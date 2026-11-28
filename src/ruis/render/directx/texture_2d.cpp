@@ -156,7 +156,7 @@ texture_2d::texture_2d(
 			const auto barrier2 = transition_barrier(
 				this->resource,
 				D3D12_RESOURCE_STATE_RENDER_TARGET,
-				D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+				D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
 			);
 			cmd->ResourceBarrier(1, &barrier2);
 		});
@@ -232,7 +232,7 @@ void texture_2d::record_upload_commands(ID3D12GraphicsCommandList* cmd, ID3D12Re
 	const auto barrier2 = transition_barrier(
 		this->resource,
 		D3D12_RESOURCE_STATE_COPY_DEST,
-		D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
 	);
 	cmd->ResourceBarrier(1, &barrier2);
 }

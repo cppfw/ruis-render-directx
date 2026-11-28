@@ -189,7 +189,7 @@ void context::create_swapchain()
 		IDXGISwapChain1* sc = nullptr;
 		check_hresult(
 			dxgi_factory->CreateSwapChainForHwnd(
-				reinterpret_cast<IUnknown*>(this->device),
+				reinterpret_cast<IUnknown*>(this->queue),
 				this->surface_ref.get().get_hwnd(),
 				&desc,
 				nullptr,
@@ -355,7 +355,7 @@ void context::wait_for_gpu()
 	}
 	// wait for the frame that rendered to the back buffer we are about to reuse
 	const auto i = int(this->frame_index);
-	if (this->frame_pending[i]) {
+	if (i >= 0 && i < int(this->back_buffer_count) && this->frame_pending[i]) {
 		const auto res = WaitForSingleObject(this->frame_fence_events[i], 10000); // 10s timeout
 		if (res != WAIT_OBJECT_0) {
 			throw std::runtime_error("directx context wait_for_gpu: the frame fence did not complete in time");
@@ -374,16 +374,21 @@ void context::ensure_frame_began()
 	this->ensure_swapchain_valid();
 
 	if (this->swapchain != nullptr) {
-		// wait for the GPU to finish with the back buffer we are about to overwrite,
-		// then advance to the next back buffer
+		// the swapchain tells us which back buffer we are about to render to
+		this->frame_index = this->swapchain->GetCurrentBackBufferIndex();
+		// wait for the GPU to finish with the back buffer we are about to overwrite
 		this->wait_for_gpu();
-		this->frame_index = (this->frame_index + 1) % this->back_buffer_count;
 	}
 
 	// reset the command allocator and the command list (the GPU has finished with
-	// the work recorded in them)
-	check_hresult(this->command_allocator->Reset(), "command allocator Reset");
-	check_hresult(this->command_list->Reset(this->command_allocator, nullptr), "command list Reset");
+	// the work recorded in them); a freshly created pair is already in the reset
+	// state and some runtimes reject Reset() on it until the first work has
+	// completed
+	if (!this->frame_first_begin) {
+		check_hresult(this->command_allocator->Reset(), "command allocator Reset");
+		check_hresult(this->command_list->Reset(this->command_allocator, nullptr), "command list Reset");
+	}
+	this->frame_first_begin = false;
 
 	this->frame_begun = true;
 }
@@ -400,7 +405,7 @@ void context::present_frame()
 
 	// signal the fence for this back buffer (waited on before it is reused)
 	const auto value = this->frame_fence->GetCompletedValue() + 1;
-	this->frame_fence->Signal(value);
+	check_hresult(this->queue->Signal(this->frame_fence, value), "queue Signal (frame fence)");
 	const auto i = int(this->frame_index);
 	check_hresult(
 		this->frame_fence->SetEventOnCompletion(value, this->frame_fence_events[i]),
@@ -790,16 +795,18 @@ void context::draw_indexed(
 		this->command_list->IASetVertexBuffers(0, UINT(views.size()), views.data());
 	}
 
-	// the index buffer
+	// the index buffer (an empty index buffer has no GPU resource)
 	{
 		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
 		const auto& ib = static_cast<const index_buffer&>(va.indices.get());
-		const auto ibv = D3D12_INDEX_BUFFER_VIEW{
-			.BufferLocation = ib.gpu_va,
-			.SizeInBytes = UINT(UINT64(ib.index_count) * (ib.index_format == DXGI_FORMAT_R16_UINT ? 2 : 4)),
-			.Format = ib.index_format
-		};
-		this->command_list->IASetIndexBuffer(&ibv);
+		if (ib.index_count > 0) {
+			const auto ibv = D3D12_INDEX_BUFFER_VIEW{
+				.BufferLocation = ib.gpu_va,
+				.SizeInBytes = UINT(UINT64(ib.index_count) * (ib.index_format == DXGI_FORMAT_R16_UINT ? 2 : 4)),
+				.Format = ib.index_format
+			};
+			this->command_list->IASetIndexBuffer(&ibv);
+		}
 	}
 
 	// the per-draw uniforms (root 32-bit constants)
@@ -843,11 +850,13 @@ void context::draw_indexed(
 		this->command_list->RSSetScissorRects(1, &scissor_desc);
 	}
 
-	// the draw call
+	// the draw call (skipped for an empty index buffer)
 	{
 		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
 		const auto& ib = static_cast<const index_buffer&>(va.indices.get());
-		this->command_list->DrawIndexedInstanced(ib.index_count, 1, 0, 0, 0);
+		if (ib.index_count > 0) {
+			this->command_list->DrawIndexedInstanced(ib.index_count, 1, 0, 0, 0);
+		}
 	}
 }
 
@@ -875,7 +884,7 @@ rasterimage::image_variant context::readback_framebuffer_color(const ruis::rende
 		const auto desc = make_buffer_desc(row_pitch * h, D3D12_RESOURCE_FLAG_NONE);
 		check_hresult(
 			this->device->CreateCommittedResource(
-				&default_heap_properties(),
+				&readback_heap_properties(),
 				D3D12_HEAP_FLAG_NONE,
 				&desc,
 				D3D12_RESOURCE_STATE_COPY_DEST,

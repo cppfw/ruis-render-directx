@@ -162,7 +162,7 @@ inline const D3D12_HEAP_PROPERTIES& default_heap_properties()
 	static const auto props = D3D12_HEAP_PROPERTIES{
 		.Type = D3D12_HEAP_TYPE_DEFAULT,
 		.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-		.MemoryPoolPreference = D3D12_MEMORY_POOL_L0,
+		.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
 		.CreationNodeMask = 0,
 		.VisibleNodeMask = 0
 	};
@@ -215,7 +215,21 @@ inline const D3D12_HEAP_PROPERTIES& upload_heap_properties()
 	static const auto props = D3D12_HEAP_PROPERTIES{
 		.Type = D3D12_HEAP_TYPE_UPLOAD,
 		.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-		.MemoryPoolPreference = D3D12_MEMORY_POOL_L0,
+		.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
+		.CreationNodeMask = 0,
+		.VisibleNodeMask = 0
+	};
+	return props;
+}
+
+// a readback heap (CPU-readable; the resources created in this heap are
+// only ever copy destinations)
+inline const D3D12_HEAP_PROPERTIES& readback_heap_properties()
+{
+	static const auto props = D3D12_HEAP_PROPERTIES{
+		.Type = D3D12_HEAP_TYPE_READBACK,
+		.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+		.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
 		.CreationNodeMask = 0,
 		.VisibleNodeMask = 0
 	};
