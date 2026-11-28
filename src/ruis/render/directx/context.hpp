@@ -53,11 +53,13 @@ struct pipeline_key {
 	uint32_t depth_enabled = 0;
 	uint32_t textured = 0;
 	uint32_t topology = 0; // D3D12_PRIMITIVE_TOPOLOGY
+	uint32_t rtv_format = 0; // DXGI_FORMAT (the current render target format)
 
 	bool operator==(const pipeline_key& o) const
 	{
 		return this->shader_kind == o.shader_kind && this->blend_key == o.blend_key &&
-			this->depth_enabled == o.depth_enabled && this->textured == o.textured && this->topology == o.topology;
+			this->depth_enabled == o.depth_enabled && this->textured == o.textured &&
+			this->topology == o.topology && this->rtv_format == o.rtv_format;
 	}
 };
 
@@ -77,6 +79,7 @@ struct pipeline_key_hash {
 		hash_combine(h, std::hash<uint32_t>()(k.depth_enabled));
 		hash_combine(h, std::hash<uint32_t>()(k.textured));
 		hash_combine(h, std::hash<uint32_t>()(k.topology));
+		hash_combine(h, std::hash<uint32_t>()(k.rtv_format));
 		return h;
 	}
 };
@@ -146,6 +149,10 @@ public:
 
 	// the packed key of the current blend state (for pipeline selection)
 	uint32_t get_blend_key() const;
+
+	// the DXGI_FORMAT of the current render target (the swapchain for the
+	// screen, the color texture for a frame buffer)
+	DXGI_FORMAT current_rtv_format() const;
 
 	// get or create a pipeline state object for the given shader + current state
 	ID3D12PipelineState* get_or_create_pipeline(

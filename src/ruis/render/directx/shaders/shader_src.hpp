@@ -22,7 +22,7 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 /*
  * The HLSL sources of the renderer's shaders.
  * They are compiled to DXIL at runtime with the D3D compiler (see
- * directx::compile_hlsl()).
+ * directx::compile_hlsl_blob(), which is what the renderer uses).
  *
  * The per-draw uniforms (the transformation matrix and the color) are passed
  * as root 32-bit constants in register b0: first a float4x4 matrix (16 floats),
@@ -45,18 +45,24 @@ namespace ruis::render::directx {
 // ============== color =========
 
 static const char* hlsl_shader_color_vertex = R"HLSL(
-RootConstants<FLOAT4X4>[1] draw_matrix : register(b0);
-RootConstants<FLOAT4>[1] draw_color : register(b16);
+cbuffer DrawConstants : register(b0)
+{
+	float4x4 draw_matrix;
+	float4 draw_color;
+};
 
 float4 main(float4 pos : POSITION) : SV_POSITION
 {
-	return draw_matrix * pos;
+	return mul(draw_matrix, pos);
 }
 )HLSL";
 
 static const char* hlsl_shader_color_fragment = R"HLSL(
-RootConstants<FLOAT4X4>[1] draw_matrix : register(b0);
-RootConstants<FLOAT4>[1] draw_color : register(b16);
+cbuffer DrawConstants : register(b0)
+{
+	float4x4 draw_matrix;
+	float4 draw_color;
+};
 
 float4 main() : SV_Target
 {
@@ -68,8 +74,11 @@ float4 main() : SV_Target
 // ============== pos_clr =======
 
 static const char* hlsl_shader_pos_clr_vertex = R"HLSL(
-RootConstants<FLOAT4X4>[1] draw_matrix : register(b0);
-RootConstants<FLOAT4>[1] draw_color : register(b16);
+cbuffer DrawConstants : register(b0)
+{
+	float4x4 draw_matrix;
+	float4 draw_color;
+};
 
 struct VS_OUT
 {
@@ -80,14 +89,19 @@ struct VS_OUT
 VS_OUT main(float4 pos : POSITION, float4 col : COLOR)
 {
 	VS_OUT o;
-	o.pos = draw_matrix * pos;
+	o.pos = mul(draw_matrix, pos);
 	o.col = col;
 	return o;
 }
 )HLSL";
 
 static const char* hlsl_shader_pos_clr_fragment = R"HLSL(
-float4 main(float4 col : COLOR) : SV_Target
+// NOTE: the VS outputs SV_POSITION at hardware register 0 and any
+// arbitrary semantic (e.g. TEXCOORD/COLOR) at register 1. The fragment shader
+// must declare SV_POSITION as an (unused) input so its arbitrary semantic
+// lines up at the same hardware register as the VS output; otherwise pipeline
+// creation fails with E_INVALIDARG ("mismatched hardware registers").
+float4 main(float4 pos : SV_POSITION, float4 col : COLOR) : SV_Target
 {
 	return col;
 }
@@ -97,8 +111,11 @@ float4 main(float4 col : COLOR) : SV_Target
 // ============== pos_tex =======
 
 static const char* hlsl_shader_pos_tex_vertex = R"HLSL(
-RootConstants<FLOAT4X4>[1] draw_matrix : register(b0);
-RootConstants<FLOAT4>[1] draw_color : register(b16);
+cbuffer DrawConstants : register(b0)
+{
+	float4x4 draw_matrix;
+	float4 draw_color;
+};
 
 struct VS_OUT
 {
@@ -109,20 +126,28 @@ struct VS_OUT
 VS_OUT main(float4 pos : POSITION, float2 uv : TEXCOORD)
 {
 	VS_OUT o;
-	o.pos = draw_matrix * pos;
+	o.pos = mul(draw_matrix, pos);
 	o.uv = uv;
 	return o;
 }
 )HLSL";
 
 static const char* hlsl_shader_pos_tex_fragment = R"HLSL(
-RootConstants<FLOAT4X4>[1] draw_matrix : register(b0);
-RootConstants<FLOAT4>[1] draw_color : register(b16);
+cbuffer DrawConstants : register(b0)
+{
+	float4x4 draw_matrix;
+	float4 draw_color;
+};
 
 Texture2D<float4> tex0 : register(t0);
 SamplerState samp0 : register(s0);
 
-float4 main(float2 uv : TEXCOORD) : SV_Target
+// NOTE: the VS outputs SV_POSITION at hardware register 0 and any
+// arbitrary semantic (e.g. TEXCOORD/COLOR) at register 1. The fragment shader
+// must declare SV_POSITION as an (unused) input so its arbitrary semantic
+// lines up at the same hardware register as the VS output; otherwise pipeline
+// creation fails with E_INVALIDARG ("mismatched hardware registers").
+float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD) : SV_Target
 {
 	return tex0.Sample(samp0, uv) * draw_color;
 }
@@ -140,13 +165,21 @@ static const char* hlsl_shader_color_pos_tex_fragment = hlsl_shader_pos_tex_frag
 static const char* hlsl_shader_color_pos_tex_alpha_vertex = hlsl_shader_pos_tex_vertex;
 
 static const char* hlsl_shader_color_pos_tex_alpha_fragment = R"HLSL(
-RootConstants<FLOAT4X4>[1] draw_matrix : register(b0);
-RootConstants<FLOAT4>[1] draw_color : register(b16);
+cbuffer DrawConstants : register(b0)
+{
+	float4x4 draw_matrix;
+	float4 draw_color;
+};
 
 Texture2D<float4> tex0 : register(t0);
 SamplerState samp0 : register(s0);
 
-float4 main(float2 uv : TEXCOORD) : SV_Target
+// NOTE: the VS outputs SV_POSITION at hardware register 0 and any
+// arbitrary semantic (e.g. TEXCOORD/COLOR) at register 1. The fragment shader
+// must declare SV_POSITION as an (unused) input so its arbitrary semantic
+// lines up at the same hardware register as the VS output; otherwise pipeline
+// creation fails with E_INVALIDARG ("mismatched hardware registers").
+float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD) : SV_Target
 {
 	return float4(draw_color.xyz, draw_color.w * tex0.Sample(samp0, uv).r);
 }
@@ -156,8 +189,11 @@ float4 main(float2 uv : TEXCOORD) : SV_Target
 // ============== color_pos_lum =
 
 static const char* hlsl_shader_color_pos_lum_vertex = R"HLSL(
-RootConstants<FLOAT4X4>[1] draw_matrix : register(b0);
-RootConstants<FLOAT4>[1] draw_color : register(b16);
+cbuffer DrawConstants : register(b0)
+{
+	float4x4 draw_matrix;
+	float4 draw_color;
+};
 
 struct VS_OUT
 {
@@ -168,17 +204,25 @@ struct VS_OUT
 VS_OUT main(float4 pos : POSITION, float lum : TEXCOORD)
 {
 	VS_OUT o;
-	o.pos = draw_matrix * pos;
+	o.pos = mul(draw_matrix, pos);
 	o.lum = lum;
 	return o;
 }
 )HLSL";
 
 static const char* hlsl_shader_color_pos_lum_fragment = R"HLSL(
-RootConstants<FLOAT4X4>[1] draw_matrix : register(b0);
-RootConstants<FLOAT4>[1] draw_color : register(b16);
+cbuffer DrawConstants : register(b0)
+{
+	float4x4 draw_matrix;
+	float4 draw_color;
+};
 
-float4 main(float lum : TEXCOORD) : SV_Target
+// NOTE: the VS outputs SV_POSITION at hardware register 0 and any
+// arbitrary semantic (e.g. TEXCOORD/COLOR) at register 1. The fragment shader
+// must declare SV_POSITION as an (unused) input so its arbitrary semantic
+// lines up at the same hardware register as the VS output; otherwise pipeline
+// creation fails with E_INVALIDARG ("mismatched hardware registers").
+float4 main(float4 pos : SV_POSITION, float lum : TEXCOORD) : SV_Target
 {
 	return float4(draw_color.xyz, draw_color.w * lum);
 }

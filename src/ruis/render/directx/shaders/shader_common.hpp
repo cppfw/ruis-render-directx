@@ -65,6 +65,18 @@ constexpr DXGI_FORMAT a1_format(shader_kind k)
 	}
 }
 
+// the semantic name of the a1 attribute (used in the vertex input layout)
+constexpr const char* a1_semantic(shader_kind k)
+{
+	switch (k) {
+		case shader_kind::pos_clr:
+			return "COLOR";
+		default:
+			// the textured shaders and the luminance shader declare it as TEXCOORD
+			return "TEXCOORD";
+	}
+}
+
 // map the VAO's rendering mode to a DirectX primitive topology
 inline D3D12_PRIMITIVE_TOPOLOGY to_topology(ruis::render::vertex_array::mode m)
 {

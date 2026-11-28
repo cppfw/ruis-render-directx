@@ -25,6 +25,7 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <cstring>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include <utki/windows.hpp>
 
@@ -59,10 +60,16 @@ context::context(
 			// maps the framework's normalized viewport coordinates (x right, y down,
 			// zero at the top-left, right/bottom edges at (1, 1)) to the DirectX NDC.
 			//
-			// In the DirectX NDC -1 -1 corresponds to the top-left corner, 1 1 to the
-			// bottom-right corner, and z points away from the viewer (same orientation
-			// as the framework, so no axis flip is needed).
-			m.set_identity().translate(-1, -1).scale(2, 2);
+			// DirectX identity matrix:
+			//   viewport edges: left = -1, right = 1, top = 1, bottom = -1
+			//   z-axis away from the viewer
+			m.set_identity()
+				// x-axis right, y-axis down, z-axis away
+				.scale(1, -1, 1)
+				// viewport edges: left = 0, top = 0
+				.translate(-1, -1)
+				// viewport edges: right = 1, bottom = 1
+				.scale(2, 2);
 			return parameters{m};
 		}()
 	),
@@ -585,6 +592,16 @@ void context::enable_depth(bool enable)
 	this->depth_enabled = enable;
 }
 
+DXGI_FORMAT context::current_rtv_format() const
+{
+	if (this->current_fb != nullptr && this->current_fb->color != nullptr) {
+		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
+		const auto& tex = static_cast<const texture_2d&>(*this->current_fb->color);
+		return to_dxgi_format_8bit(tex.ri_format);
+	}
+	return DXGI_FORMAT_B8G8R8A8_UNORM;
+}
+
 uint32_t context::get_blend_key() const
 {
 	// pack the blend state into a key for the pipeline cache:
@@ -602,27 +619,8 @@ uint32_t context::get_blend_key() const
 
 ID3DBlob* context::compile_shader(const char* hlsl, const char* entry_point, const char* profile)
 {
-	ID3DBlob* blob = nullptr;
-	ID3DBlob* err_blob = nullptr;
-	check_hresult(
-		D3DCompile(
-			hlsl,
-			strlen(hlsl),
-			"ruis-render-directx.hlsl",
-			nullptr,
-			nullptr,
-			entry_point,
-			profile,
-			0,
-			0,
-			&blob,
-			&err_blob
-		),
-		"D3DCompile"
-	);
-	if (err_blob != nullptr) {
-		err_blob->Release();
-	}
+	// the shared helper throws with the compiler's error message on failure
+	auto* blob = compile_hlsl_blob(hlsl, entry_point, profile);
 	this->shader_blobs.emplace_back(blob);
 	return blob;
 }
@@ -635,12 +633,13 @@ ID3D12PipelineState* context::build_pipeline(
 )
 {
 	// compile the shaders to DXIL (the blobs are kept alive in shader_blobs)
-	auto* vs_blob = this->compile_shader(vertex_hlsl, "main", "vs_6_0");
-	auto* fs_blob = this->compile_shader(fragment_hlsl, "main", "ps_6_0");
+	auto* vs_blob = this->compile_shader(vertex_hlsl, "main", "vs_5_1");
+	auto* fs_blob = this->compile_shader(fragment_hlsl, "main", "ps_5_1");
 
 	// ---- the vertex input layout ----
-	// all vertices are stored as float4 (4 floats) in the vertex buffer; the a1
-	// attribute (if present) is the tail of the float4 (its format is shader-specific)
+	// each buffer of the vertex array holds float4 (4 floats) vertices with the
+	// same stride; the a1 attribute (if present) reads the first few floats of the
+	// second buffer (its format is shader-specific)
 	const auto a1 = shader_kind(key.shader_kind);
 	auto input_layout_elements = std::vector<D3D12_INPUT_ELEMENT_DESC>{
 		{.SemanticName = "POSITION",
@@ -653,11 +652,11 @@ ID3D12PipelineState* context::build_pipeline(
 	if (has_a1) {
 		input_layout_elements.push_back(
 			D3D12_INPUT_ELEMENT_DESC{
-				.SemanticName = "TEXCOORD",
+				.SemanticName = a1_semantic(a1),
 				.SemanticIndex = 0,
 				.Format = a1_format(a1),
 				.InputSlot = 1,
-				.AlignedByteOffset = UINT(vertex_stride_bytes),
+				.AlignedByteOffset = 0,
 				.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA
 			}
 		);
@@ -698,14 +697,14 @@ ID3D12PipelineState* context::build_pipeline(
 
 	const auto pipeline_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC{
 		.pRootSignature = this->root_signature,
-		.VS = D3D12_SHADER_BYTECODE{vs_blob->GetBufferPointer(), vs_blob->GetBufferSize()},
-		.PS = D3D12_SHADER_BYTECODE{fs_blob->GetBufferPointer(), fs_blob->GetBufferSize()},
+		.VS = D3D12_SHADER_BYTECODE{vs_blob->GetBufferPointer(), UINT(vs_blob->GetBufferSize())},
+		.PS = D3D12_SHADER_BYTECODE{fs_blob->GetBufferPointer(), UINT(fs_blob->GetBufferSize())},
 		.BlendState = blend,
 		.SampleMask = 0xFFFFFFFF,
 		.RasterizerState =
 			D3D12_RASTERIZER_DESC{
 									.FillMode = D3D12_FILL_MODE_SOLID,
-									.CullMode = D3D12_CULL_MODE_NONE,
+									.CullMode = D3D12_CULL_MODE_BACK,
 									.FrontCounterClockwise = FALSE,
 									.DepthBias = 0,
 									.DepthBiasClamp = 0.0f,
@@ -721,17 +720,15 @@ ID3D12PipelineState* context::build_pipeline(
 		.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
 		.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
 		.NumRenderTargets = 1,
-		.RTVFormats = {DXGI_FORMAT_UNKNOWN}, // the actual format depends on the render target
-		.DSVFormat = DXGI_FORMAT_UNKNOWN, // the actual format depends on the depth texture
+		.RTVFormats = {static_cast<DXGI_FORMAT>(key.rtv_format)},
+		.DSVFormat = use_depth ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_UNKNOWN,
 		.SampleDesc = {.Count = 1, .Quality = 0},
 		.NodeMask = 0
 	};
 
 	ID3D12PipelineState* pso = nullptr;
-	check_hresult(
-		this->device->CreateGraphicsPipelineState(&pipeline_desc, IID_PPV_ARGS(&pso)),
-		"CreateGraphicsPipelineState"
-	);
+	const auto hr = this->device->CreateGraphicsPipelineState(&pipeline_desc, IID_PPV_ARGS(&pso));
+	check_hresult(hr, "CreateGraphicsPipelineState");
 	return pso;
 }
 
@@ -748,7 +745,8 @@ ID3D12PipelineState* context::get_or_create_pipeline(
 		.blend_key = this->get_blend_key(),
 		.depth_enabled = uint32_t(this->depth_enabled ? 1 : 0),
 		.textured = uint32_t(textured ? 1 : 0),
-		.topology = uint32_t(topology)
+		.topology = uint32_t(topology),
+		.rtv_format = uint32_t(this->current_rtv_format())
 	};
 
 	const auto it = this->pipelines.find(key);
@@ -776,18 +774,20 @@ void context::draw_indexed(
 	this->command_list->SetPipelineState(pso);
 	this->command_list->IASetPrimitiveTopology(to_topology(va.rendering_mode));
 
-	// the vertex buffer (the first buffer of the vertex array; the vertex data of
-	// all buffers is expected to have the same float4 layout)
+	// the vertex buffers (one per slot; all buffers have the same float4 layout)
 	{
 		utki::assert(!va.buffers.empty(), SL);
-		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
-		const auto& vb = static_cast<const vertex_buffer&>(va.buffers.front().get());
-		const auto vbv = D3D12_VERTEX_BUFFER_VIEW{
-			.BufferLocation = vb.gpu_va,
-			.SizeInBytes = UINT(vb.byte_size),
-			.StrideInBytes = UINT(vertex_stride_bytes)
-		};
-		this->command_list->IASetVertexBuffers(0, 1, &vbv);
+		std::vector<D3D12_VERTEX_BUFFER_VIEW> views(va.buffers.size());
+		for (size_t i = 0; i < va.buffers.size(); ++i) {
+			// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
+			const auto& vb = static_cast<const vertex_buffer&>(va.buffers[i].get());
+			views[i] = D3D12_VERTEX_BUFFER_VIEW{
+				.BufferLocation = vb.gpu_va,
+				.SizeInBytes = UINT(vb.byte_size),
+				.StrideInBytes = UINT(vertex_stride_bytes)
+			};
+		}
+		this->command_list->IASetVertexBuffers(0, UINT(views.size()), views.data());
 	}
 
 	// the index buffer
@@ -892,7 +892,7 @@ rasterimage::image_variant context::readback_framebuffer_color(const ruis::rende
 		const auto desc = make_buffer_desc(row_pitch * h, D3D12_RESOURCE_FLAG_NONE);
 		check_hresult(
 			this->device->CreateCommittedResource(
-				&upload_heap_properties(),
+				&default_heap_properties(),
 				D3D12_HEAP_FLAG_NONE,
 				&desc,
 				D3D12_RESOURCE_STATE_COPY_DEST,
