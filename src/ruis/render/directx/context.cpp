@@ -950,7 +950,7 @@ rasterimage::image_variant context::readback_framebuffer_color(const ruis::rende
 	this->wait_for_gpu();
 
 	// read the data back (the row pitch is the one the buffer was allocated with)
-	std::vector<uint8_t> pixels(row_pitch * h);
+	std::vector<uint8_t> pixels(SIZE_T(row_pitch * h));
 	{
 		const auto pitch = row_pitch;
 		D3D12_RANGE read_range{0, SIZE_T(pitch * h)};
@@ -959,7 +959,7 @@ rasterimage::image_variant context::readback_framebuffer_color(const ruis::rende
 		auto* dst = pixels.data();
 		auto* src = static_cast<const uint8_t*>(mapped);
 		for (UINT y = 0; y < h; ++y) {
-			std::memcpy(dst, src, row_pitch);
+			std::memcpy(dst, src, SIZE_T(row_pitch));
 			dst += row_pitch;
 			src += pitch;
 		}
