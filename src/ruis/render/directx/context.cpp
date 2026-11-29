@@ -749,7 +749,10 @@ ID3D12PipelineState* context::build_pipeline(
 bool context::triangle_fan_supported() const
 {
 	if (!this->triangle_fan_supported_checked) {
-#if defined(D3D12_FEATURE_D3D12_OPTIONS15) && defined(D3D12_FEATURE_DATA_D3D12_OPTIONS15)
+		// D3D12_FEATURE_D3D12_OPTIONS15 and D3D12_FEATURE_DATA_D3D12_OPTIONS15 are
+		// enum/struct declarations, not macros, so they cannot be detected with
+		// #if defined(); instead, call the check unconditionally and treat any
+		// failure as "unsupported" (the check is conservative).
 		D3D12_FEATURE_DATA_D3D12_OPTIONS15 options{};
 		const auto hr = this->device->CheckFeatureSupport(
 			D3D12_FEATURE_D3D12_OPTIONS15,
@@ -757,11 +760,6 @@ bool context::triangle_fan_supported() const
 			sizeof(options)
 		);
 		this->triangle_fan_supported_cache = SUCCEEDED(hr) && options.TriangleFanSupported != FALSE;
-#else
-		// this toolchain does not declare OPTIONS15 at all: treat triangle fan as
-		// unsupported (the check is conservative)
-		this->triangle_fan_supported_cache = false;
-#endif
 		this->triangle_fan_supported_checked = true;
 	}
 	return this->triangle_fan_supported_cache;

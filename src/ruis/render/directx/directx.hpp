@@ -156,6 +156,17 @@ inline DXGI_FORMAT to_dxgi_format_8bit(rasterimage::format f)
 // would be invalid.)
 inline constexpr auto D3D12_RESOURCE_STATE_DEPTH_STENCIL = D3D12_RESOURCE_STATE_DEPTH_WRITE;
 
+// The triangle fan primitive topology (value 6). The official Windows SDK
+// declares it as a named constant (D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN); the
+// mingw-w64 headers do not, so keep a local constant with the documented value
+// there. The device support is still conditional and checked at runtime via
+// CheckFeatureSupport (see context::triangle_fan_supported()).
+#if defined(__MINGW32__) || defined(__MINGW64__)
+inline constexpr D3D12_PRIMITIVE_TOPOLOGY d3d12_topology_triangle_fan = static_cast<D3D12_PRIMITIVE_TOPOLOGY>(6);
+#else
+inline constexpr D3D12_PRIMITIVE_TOPOLOGY d3d12_topology_triangle_fan = D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN;
+#endif
+
 inline const D3D12_HEAP_PROPERTIES& default_heap_properties()
 {
 	// a process-wide singleton (the properties are immutable)
