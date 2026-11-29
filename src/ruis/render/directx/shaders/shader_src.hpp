@@ -44,7 +44,7 @@ namespace ruis::render::directx {
 // ==============================
 // ============== color =========
 
-static const char* hlsl_shader_color_vertex = R"HLSL(
+inline constexpr const char* hlsl_shader_color_vertex = R"HLSL(
 cbuffer DrawConstants : register(b0)
 {
 	float4x4 draw_matrix;
@@ -57,7 +57,7 @@ float4 main(float4 pos : POSITION) : SV_POSITION
 }
 )HLSL";
 
-static const char* hlsl_shader_color_fragment = R"HLSL(
+inline constexpr const char* hlsl_shader_color_fragment = R"HLSL(
 cbuffer DrawConstants : register(b0)
 {
 	float4x4 draw_matrix;
@@ -73,7 +73,7 @@ float4 main() : SV_Target
 // ==============================
 // ============== pos_clr =======
 
-static const char* hlsl_shader_pos_clr_vertex = R"HLSL(
+inline constexpr const char* hlsl_shader_pos_clr_vertex = R"HLSL(
 cbuffer DrawConstants : register(b0)
 {
 	float4x4 draw_matrix;
@@ -95,7 +95,7 @@ VS_OUT main(float4 pos : POSITION, float4 col : COLOR)
 }
 )HLSL";
 
-static const char* hlsl_shader_pos_clr_fragment = R"HLSL(
+inline constexpr const char* hlsl_shader_pos_clr_fragment = R"HLSL(
 // NOTE: the VS outputs SV_POSITION at hardware register 0 and any
 // arbitrary semantic (e.g. TEXCOORD/COLOR) at register 1. The fragment shader
 // must declare SV_POSITION as an (unused) input so its arbitrary semantic
@@ -110,7 +110,7 @@ float4 main(float4 pos : SV_POSITION, float4 col : COLOR) : SV_Target
 // ==============================
 // ============== pos_tex =======
 
-static const char* hlsl_shader_pos_tex_vertex = R"HLSL(
+inline constexpr const char* hlsl_shader_pos_tex_vertex = R"HLSL(
 cbuffer DrawConstants : register(b0)
 {
 	float4x4 draw_matrix;
@@ -132,7 +132,7 @@ VS_OUT main(float4 pos : POSITION, float2 uv : TEXCOORD)
 }
 )HLSL";
 
-static const char* hlsl_shader_pos_tex_fragment = R"HLSL(
+inline constexpr const char* hlsl_shader_pos_tex_fragment = R"HLSL(
 cbuffer DrawConstants : register(b0)
 {
 	float4x4 draw_matrix;
@@ -156,15 +156,15 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD) : SV_Target
 // ==============================
 // ============== color_pos_tex =
 
-static const char* hlsl_shader_color_pos_tex_vertex = hlsl_shader_pos_tex_vertex;
-static const char* hlsl_shader_color_pos_tex_fragment = hlsl_shader_pos_tex_fragment;
+inline constexpr const char* hlsl_shader_color_pos_tex_vertex = hlsl_shader_pos_tex_vertex;
+inline constexpr const char* hlsl_shader_color_pos_tex_fragment = hlsl_shader_pos_tex_fragment;
 
 // ==============================
 // ============== color_pos_tex_alpha =
 
-static const char* hlsl_shader_color_pos_tex_alpha_vertex = hlsl_shader_pos_tex_vertex;
+inline constexpr const char* hlsl_shader_color_pos_tex_alpha_vertex = hlsl_shader_pos_tex_vertex;
 
-static const char* hlsl_shader_color_pos_tex_alpha_fragment = R"HLSL(
+inline constexpr const char* hlsl_shader_color_pos_tex_alpha_fragment = R"HLSL(
 cbuffer DrawConstants : register(b0)
 {
 	float4x4 draw_matrix;
@@ -188,7 +188,7 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD) : SV_Target
 // ==============================
 // ============== color_pos_lum =
 
-static const char* hlsl_shader_color_pos_lum_vertex = R"HLSL(
+inline constexpr const char* hlsl_shader_color_pos_lum_vertex = R"HLSL(
 cbuffer DrawConstants : register(b0)
 {
 	float4x4 draw_matrix;
@@ -210,7 +210,7 @@ VS_OUT main(float4 pos : POSITION, float lum : TEXCOORD)
 }
 )HLSL";
 
-static const char* hlsl_shader_color_pos_lum_fragment = R"HLSL(
+inline constexpr const char* hlsl_shader_color_pos_lum_fragment = R"HLSL(
 cbuffer DrawConstants : register(b0)
 {
 	float4x4 draw_matrix;
