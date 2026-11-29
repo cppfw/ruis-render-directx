@@ -58,6 +58,9 @@ void directx_shader_render(
 		}
 	}
 
+	// the requested topology must be supported by the device (e.g. triangle fan)
+	ctx.check_topology_supported(va.rendering_mode);
+
 	// the per-draw uniforms (root constants)
 	draw_uniforms u{};
 	write_draw_uniforms(&u, m, color);

@@ -163,6 +163,12 @@ public:
 		const char* fragment_hlsl
 	);
 
+	// whether the device supports the triangle fan primitive topology (queried once)
+	bool triangle_fan_supported() const;
+
+	// throw std::runtime_error if the requested topology is not supported
+	void check_topology_supported(ruis::render::vertex_array::mode m) const;
+
 	// begin a frame (acquire the back buffer, reset the command list). Idempotent
 	// within a frame.
 	void ensure_frame_began();
@@ -227,6 +233,10 @@ private:
 	// ---- current frame state ----
 	bool frame_begun = false;
 	bool frame_first_begin = true; // a fresh command allocator rejects Reset() on some runtimes
+
+	// lazily queried triangle fan support cache (thread-safe enough: the render calls come from one thread)
+	mutable bool triangle_fan_supported_checked = false;
+	mutable bool triangle_fan_supported_cache = false;
 
 	// ---- renderer state ----
 	ruis::render::frame_buffer* current_fb = nullptr; // the current framebuffer (nullptr = screen)

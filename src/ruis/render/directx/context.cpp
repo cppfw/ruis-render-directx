@@ -737,6 +737,33 @@ ID3D12PipelineState* context::build_pipeline(
 	return pso;
 }
 
+bool context::triangle_fan_supported() const
+{
+	if (!this->triangle_fan_supported_checked) {
+#if defined(D3D12_FEATURE_D3D12_OPTIONS15) && defined(D3D12_FEATURE_DATA_D3D12_OPTIONS15)
+		D3D12_FEATURE_DATA_D3D12_OPTIONS15 options{};
+		const auto hr = this->device->CheckFeatureSupport(
+			D3D12_FEATURE_D3D12_OPTIONS15,
+			&options,
+			sizeof(options)
+		);
+		this->triangle_fan_supported_cache = SUCCEEDED(hr) && options.TriangleFanSupported != FALSE;
+#else
+		// this toolchain does not declare OPTIONS15: conservative -> no triangle fan
+		this->triangle_fan_supported_cache = false;
+#endif
+		this->triangle_fan_supported_checked = true;
+	}
+	return this->triangle_fan_supported_cache;
+}
+
+void context::check_topology_supported(ruis::render::vertex_array::mode m) const
+{
+	if (m == ruis::render::vertex_array::mode::triangle_fan && !this->triangle_fan_supported()) {
+		throw std::runtime_error("Unsupported: triangle_fan primitive topology");
+	}
+}
+
 ID3D12PipelineState* context::get_or_create_pipeline(
 	shader_kind kind, //
 	bool textured,
