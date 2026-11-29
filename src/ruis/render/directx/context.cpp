@@ -700,6 +700,13 @@ ID3D12PipelineState* context::build_pipeline(
 	depth_stencil.FrontFace.StencilPassOp = D3D12_STENCIL_OP_KEEP;
 	depth_stencil.BackFace.StencilPassOp = D3D12_STENCIL_OP_KEEP;
 
+	// ---- the pipeline ----
+	// Culling / winding: same settings as the Vulkan and OpenGL renderers
+	// (cull the back face, front face counter-clockwise). For triangle-strip
+	// primitives the rasterizer automatically adjusts the winding of the
+	// second and fourth (and so on) triangles so that all triangles in the
+	// strip have the same facing orientation; the quad indices in ruis do
+	// not need to be consistent-oriented (see renderer.hpp).
 	const auto pipeline_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC{
 		.pRootSignature = this->root_signature,
 		.VS = D3D12_SHADER_BYTECODE{vs_blob->GetBufferPointer(), UINT(vs_blob->GetBufferSize())},
@@ -710,7 +717,7 @@ ID3D12PipelineState* context::build_pipeline(
 			D3D12_RASTERIZER_DESC{
 									.FillMode = D3D12_FILL_MODE_SOLID,
 									.CullMode = D3D12_CULL_MODE_BACK,
-									.FrontCounterClockwise = FALSE,
+									.FrontCounterClockwise = TRUE,
 									.DepthBias = 0,
 									.DepthBiasClamp = 0.0f,
 									.SlopeScaledDepthBias = 0.0f,
