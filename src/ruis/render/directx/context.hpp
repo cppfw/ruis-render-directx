@@ -163,7 +163,9 @@ public:
 		const char* fragment_hlsl
 	);
 
-	// whether the device supports the triangle fan primitive topology (queried once)
+	// whether the device supports the triangle fan primitive topology (queried once, lazily).
+	// NOTE: triangle fan was not supported by earlier D3D12, but later DirectX versions
+	// re-introduced it, so support must be checked on the device, not assumed.
 	bool triangle_fan_supported() const;
 
 	// throw std::runtime_error if the requested topology is not supported

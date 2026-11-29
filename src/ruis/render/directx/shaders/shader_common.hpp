@@ -89,8 +89,10 @@ inline D3D12_PRIMITIVE_TOPOLOGY to_topology(ruis::render::vertex_array::mode m)
 #if defined(D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN)
 			return D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN;
 #else
-			// this toolchain does not declare triangle fan (e.g. mingw64):
-			// treat it as unsupported
+			// NOTE: earlier D3D12 did not support triangle fans, but later
+			// DirectX versions re-introduced it. This toolchain does not even
+			// declare the topology constant (e.g. mingw64 headers), so it
+			// cannot be mapped: treat it as unsupported.
 			throw std::runtime_error("Unsupported: triangle_fan primitive topology");
 #endif
 		case ruis::render::vertex_array::mode::line_loop:

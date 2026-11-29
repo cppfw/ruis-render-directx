@@ -1,0 +1,1044 @@
+diff --git a/src/ruis/render/directx/context.cpp b/src/ruis/render/directx/context.cpp
+index 26af34e..ed5b1ef 100644
+--- a/src/ruis/render/directx/context.cpp
++++ b/src/ruis/render/directx/context.cpp
+@@ -22,9 +22,11 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
+ #include "context.hpp"
+ 
+ #include <algorithm>
++#include <cstdio>
+ #include <cstring>
+ #include <stdexcept>
+ #include <utility>
++#include <vector>
+ 
+ #include <utki/windows.hpp>
+ 
+@@ -34,6 +36,7 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
+ #include "texture_depth.hpp"
+ #include "vertex_array.hpp"
+ #include "vertex_buffer.hpp"
++#include "shaders/shader_src.hpp"
+ 
+ using namespace ruis::render::directx;
+ 
+@@ -44,6 +47,38 @@ constexpr ruis::real ndc_to_unit_scale = ruis::real(0.5);
+ // the size of a vertex in bytes: all vertex attributes are stored as float4 (4 floats)
+ constexpr UINT64 vertex_stride_bytes = 4 * sizeof(float);
+ 
++// TEMPORARY: dump stored debug messages from the info queue (diagnostics)
++void dump_info_queue_messages(ID3D12Device* device)
++{
++	if (device == nullptr) {
++		return;
++	}
++	ID3D12InfoQueue* iq = nullptr;
++	if (FAILED(device->QueryInterface(IID_PPV_ARGS(&iq))) || iq == nullptr) {
++		fprintf(stderr, "dump_info_queue_messages: QueryInterface(ID3D12InfoQueue) failed\n");
++		return;
++	}
++	const auto num = iq->GetNumStoredMessages();
++	fprintf(stderr, "dump_info_queue_messages: %llu stored messages\n", (unsigned long long)num);
++	for (uint64_t i = 0; i < num; ++i) {
++		D3D12_MESSAGE msg{};
++		SIZE_T len = sizeof(msg);
++		if (FAILED(iq->GetMessage(i, nullptr, &len)) || len == 0) {
++			fprintf(stderr, "  message %llu: GetMessage(description) failed\n", (unsigned long long)i);
++			continue;
++		}
++		std::vector<unsigned char> buf(len);
++		const auto hr = iq->GetMessage(i, reinterpret_cast<D3D12_MESSAGE*>(buf.data()), &len);
++		if (FAILED(hr)) {
++			fprintf(stderr, "  message %llu: GetMessage failed (hr=0x%08x)\n", (unsigned long long)i, unsigned(hr));
++			continue;
++		}
++		const auto& m = *reinterpret_cast<const D3D12_MESSAGE*>(buf.data());
++		fprintf(stderr, "  [%u] %.*s\n", unsigned(m.Severity), int(m.DescriptionByteLength), m.pDescription ? m.pDescription : "(null)");
++	}
++	iq->Release();
++}
++
+ } // namespace
+ 
+ context::context(
+@@ -59,10 +94,16 @@ context::context(
+ 			// maps the framework's normalized viewport coordinates (x right, y down,
+ 			// zero at the top-left, right/bottom edges at (1, 1)) to the DirectX NDC.
+ 			//
+-			// In the DirectX NDC -1 -1 corresponds to the top-left corner, 1 1 to the
+-			// bottom-right corner, and z points away from the viewer (same orientation
+-			// as the framework, so no axis flip is needed).
+-			m.set_identity().translate(-1, -1).scale(2, 2);
++			// DirectX identity matrix:
++			//   viewport edges: left = -1, right = 1, top = 1, bottom = -1
++			//   z-axis away from the viewer
++			m.set_identity()
++				// x-axis right, y-axis down, z-axis away
++				.scale(1, -1, 1)
++				// viewport edges: left = 0, top = 0
++				.translate(-1, -1)
++				// viewport edges: right = 1, bottom = 1
++				.scale(2, 2);
+ 			return parameters{m};
+ 		}()
+ 	),
+@@ -182,7 +223,7 @@ void context::create_swapchain()
+ 		IDXGISwapChain1* sc = nullptr;
+ 		check_hresult(
+ 			dxgi_factory->CreateSwapChainForHwnd(
+-				reinterpret_cast<IUnknown*>(this->device),
++				reinterpret_cast<IUnknown*>(this->queue),
+ 				this->surface_ref.get().get_hwnd(),
+ 				&desc,
+ 				nullptr,
+@@ -210,6 +251,12 @@ void context::create_swapchain()
+ 	utki::assert(this->back_buffer_count == 0 || this->back_buffers.size() == this->back_buffer_count, SL);
+ 	this->back_buffer_count = UINT(this->back_buffers.size());
+ 	utki::assert(this->back_buffer_count >= 2, SL);
++	fprintf(stderr, "create_swapchain: back_buffer_count=%u window_dims=(%u,%u) swapchain_vsync=%d\n", UINT(this->back_buffer_count), this->window_dims.x(), this->window_dims.y(), (int)this->swapchain_vsync);
++	{
++		DXGI_SWAP_CHAIN_DESC desc{};
++		this->swapchain->GetDesc(&desc);
++		fprintf(stderr, "create_swapchain: swapchain format=%u back buffer0 format=%u\n", unsigned(desc.BufferDesc.Format), unsigned(this->back_buffers[0]->GetDesc().Format));
++	}
+ 
+ 	// one RTV descriptor per back buffer
+ 	{
+@@ -348,7 +395,7 @@ void context::wait_for_gpu()
+ 	}
+ 	// wait for the frame that rendered to the back buffer we are about to reuse
+ 	const auto i = int(this->frame_index);
+-	if (this->frame_pending[i]) {
++	if (i < 3 && this->frame_pending[i]) {
+ 		const auto res = WaitForSingleObject(this->frame_fence_events[i], 10000); // 10s timeout
+ 		if (res != WAIT_OBJECT_0) {
+ 			throw std::runtime_error("directx context wait_for_gpu: the frame fence did not complete in time");
+@@ -367,10 +414,10 @@ void context::ensure_frame_began()
+ 	this->ensure_swapchain_valid();
+ 
+ 	if (this->swapchain != nullptr) {
+-		// wait for the GPU to finish with the back buffer we are about to overwrite,
+-		// then advance to the next back buffer
++		// the swapchain tells us which back buffer we are about to render to
++		this->frame_index = this->swapchain->GetCurrentBackBufferIndex();
++		// wait for the GPU to finish with the back buffer we are about to overwrite
+ 		this->wait_for_gpu();
+-		this->frame_index = (this->frame_index + 1) % this->back_buffer_count;
+ 	}
+ 
+ 	// reset the command allocator and the command list (the GPU has finished with
+@@ -383,6 +430,7 @@ void context::ensure_frame_began()
+ 	}
+ 	this->frame_first_begin = false;
+ 
++
+ 	this->frame_begun = true;
+ }
+ 
+@@ -398,7 +446,7 @@ void context::present_frame()
+ 
+ 	// signal the fence for this back buffer (waited on before it is reused)
+ 	const auto value = this->frame_fence->GetCompletedValue() + 1;
+-	this->frame_fence->Signal(value);
++	check_hresult(this->queue->Signal(this->frame_fence, value), "queue Signal (frame fence)");
+ 	const auto i = int(this->frame_index);
+ 	check_hresult(
+ 		this->frame_fence->SetEventOnCompletion(value, this->frame_fence_events[i]),
+@@ -409,7 +457,8 @@ void context::present_frame()
+ 	// present the back buffer to the window
+ 	if (this->swapchain != nullptr) {
+ 		const auto hr = this->swapchain->Present(this->swapchain_vsync ? 1 : 0, 0);
+-		(void)hr; // a failed present (e.g. window minimized) is not fatal
++		fprintf(stderr, "present_frame: Present hr=0x%08x\n", unsigned(hr)); // a failed present (e.g. window minimized) is not fatal
++		if (FAILED(hr)) { dump_info_queue_messages(this->device); }
+ 	}
+ }
+ 
+@@ -588,6 +637,16 @@ void context::enable_depth(bool enable)
+ 	this->depth_enabled = enable;
+ }
+ 
++DXGI_FORMAT context::current_rtv_format() const
++{
++	if (this->current_fb != nullptr && this->current_fb->color != nullptr) {
++		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
++		const auto& tex = static_cast<const texture_2d&>(*this->current_fb->color);
++		return to_dxgi_format_8bit(tex.ri_format);
++	}
++	return DXGI_FORMAT_B8G8R8A8_UNORM;
++}
++
+ uint32_t context::get_blend_key() const
+ {
+ 	// pack the blend state into a key for the pipeline cache:
+@@ -605,27 +664,8 @@ uint32_t context::get_blend_key() const
+ 
+ ID3DBlob* context::compile_shader(const char* hlsl, const char* entry_point, const char* profile)
+ {
+-	ID3DBlob* blob = nullptr;
+-	ID3DBlob* err_blob = nullptr;
+-	check_hresult(
+-		D3DCompile(
+-			hlsl,
+-			strlen(hlsl),
+-			"ruis-render-directx.hlsl",
+-			nullptr,
+-			nullptr,
+-			entry_point,
+-			profile,
+-			0,
+-			0,
+-			&blob,
+-			&err_blob
+-		),
+-		"D3DCompile"
+-	);
+-	if (err_blob != nullptr) {
+-		err_blob->Release();
+-	}
++	// the shared helper throws with the compiler's error message on failure
++	auto* blob = compile_hlsl_blob(hlsl, entry_point, profile);
+ 	this->shader_blobs.emplace_back(blob);
+ 	return blob;
+ }
+@@ -637,13 +677,19 @@ ID3D12PipelineState* context::build_pipeline(
+ 	const char* fragment_hlsl
+ )
+ {
++	fprintf(stderr, "build_pipeline: pre-compile\n");
+ 	// compile the shaders to DXIL (the blobs are kept alive in shader_blobs)
+-	auto* vs_blob = this->compile_shader(vertex_hlsl, "main", "vs_6_0");
+-	auto* fs_blob = this->compile_shader(fragment_hlsl, "main", "ps_6_0");
++	auto* vs_blob = this->compile_shader(vertex_hlsl, "main", "vs_5_1");
++	fprintf(stderr, "build_pipeline: post-vs-compile\n");
++	fprintf(stderr, "build_pipeline: pre-fs-compile\n");
++	auto* fs_blob = this->compile_shader(fragment_hlsl, "main", "ps_5_1");
++	fprintf(stderr, "build_pipeline: post-fs-compile\n");
+ 
++	fprintf(stderr, "build_pipeline: pre-input-layout\n");
+ 	// ---- the vertex input layout ----
+-	// all vertices are stored as float4 (4 floats) in the vertex buffer; the a1
+-	// attribute (if present) is the tail of the float4 (its format is shader-specific)
++	// each buffer of the vertex array holds float4 (4 floats) vertices with the
++	// same stride; the a1 attribute (if present) reads the first few floats of the
++	// second buffer (its format is shader-specific)
+ 	const auto a1 = shader_kind(key.shader_kind);
+ 	auto input_layout_elements = std::vector<D3D12_INPUT_ELEMENT_DESC>{
+ 		{.SemanticName = "POSITION",
+@@ -656,11 +702,11 @@ ID3D12PipelineState* context::build_pipeline(
+ 	if (has_a1) {
+ 		input_layout_elements.push_back(
+ 			D3D12_INPUT_ELEMENT_DESC{
+-				.SemanticName = "TEXCOORD",
++				.SemanticName = a1_semantic(a1),
+ 				.SemanticIndex = 0,
+ 				.Format = a1_format(a1),
+ 				.InputSlot = 1,
+-				.AlignedByteOffset = UINT(vertex_stride_bytes),
++				.AlignedByteOffset = 0,
+ 				.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA
+ 			}
+ 		);
+@@ -699,16 +745,32 @@ ID3D12PipelineState* context::build_pipeline(
+ 	depth_stencil.FrontFace.StencilPassOp = D3D12_STENCIL_OP_KEEP;
+ 	depth_stencil.BackFace.StencilPassOp = D3D12_STENCIL_OP_KEEP;
+ 
++	fprintf(stderr, "build_pipeline: vs_blob size=%u\n", UINT(vs_blob->GetBufferSize()));
++	fprintf(stderr, "build_pipeline: fs_blob size=%u\n", UINT(fs_blob->GetBufferSize()));
++	fprintf(stderr, "build_pipeline: input_layout NumElements=%u\n", UINT(input_layout.NumElements));
++	fprintf(stderr, "build_pipeline: pso key rtv_format=%u depth=%d topology=%u\n", key.rtv_format, use_depth ? 1 : 0, key.topology);
++	// TEMPORARY: dump the shader blobs to files for analysis
++	{
++		const auto vs_ptr = (const unsigned char*)vs_blob->GetBufferPointer();
++		const auto fs_ptr = (const unsigned char*)fs_blob->GetBufferPointer();
++		FILE* f = nullptr;
++		fopen_s(&f, "vs_dump.bin", "wb"); if (f) { fwrite(vs_ptr, 1, vs_blob->GetBufferSize(), f); fclose(f); }
++		fopen_s(&f, "fs_dump.bin", "wb"); if (f) { fwrite(fs_ptr, 1, fs_blob->GetBufferSize(), f); fclose(f); }
++	}
++	fprintf(stderr, "build_pipeline: vs first bytes: %02x %02x %02x %02x %02x %02x %02x %02x\n", ((const unsigned char*)vs_blob->GetBufferPointer())[0], ((const unsigned char*)vs_blob->GetBufferPointer())[1], ((const unsigned char*)vs_blob->GetBufferPointer())[2], ((const unsigned char*)vs_blob->GetBufferPointer())[3], ((const unsigned char*)vs_blob->GetBufferPointer())[4], ((const unsigned char*)vs_blob->GetBufferPointer())[5], ((const unsigned char*)vs_blob->GetBufferPointer())[6], ((const unsigned char*)vs_blob->GetBufferPointer())[7]);
++	fprintf(stderr, "build_pipeline: fs first bytes: %02x %02x %02x %02x %02x %02x %02x %02x\n", ((const unsigned char*)fs_blob->GetBufferPointer())[0], ((const unsigned char*)fs_blob->GetBufferPointer())[1], ((const unsigned char*)fs_blob->GetBufferPointer())[2], ((const unsigned char*)fs_blob->GetBufferPointer())[3], ((const unsigned char*)fs_blob->GetBufferPointer())[4], ((const unsigned char*)fs_blob->GetBufferPointer())[5], ((const unsigned char*)fs_blob->GetBufferPointer())[6], ((const unsigned char*)fs_blob->GetBufferPointer())[7]);
++	fprintf(stderr, "build_pipeline: vs input semantics: %s\n", "check");
++	fprintf(stderr, "build_pipeline: pre-CreateGraphicsPipelineState\n");
+ 	const auto pipeline_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC{
+ 		.pRootSignature = this->root_signature,
+-		.VS = D3D12_SHADER_BYTECODE{vs_blob->GetBufferPointer(), vs_blob->GetBufferSize()},
+-		.PS = D3D12_SHADER_BYTECODE{fs_blob->GetBufferPointer(), fs_blob->GetBufferSize()},
++		.VS = D3D12_SHADER_BYTECODE{vs_blob->GetBufferPointer(), UINT(vs_blob->GetBufferSize())},
++		.PS = D3D12_SHADER_BYTECODE{fs_blob->GetBufferPointer(), UINT(fs_blob->GetBufferSize())},
+ 		.BlendState = blend,
+ 		.SampleMask = 0xFFFFFFFF,
+ 		.RasterizerState =
+ 			D3D12_RASTERIZER_DESC{
+ 									.FillMode = D3D12_FILL_MODE_SOLID,
+-									.CullMode = D3D12_CULL_MODE_NONE,
++									.CullMode = D3D12_CULL_MODE_BACK,
+ 									.FrontCounterClockwise = FALSE,
+ 									.DepthBias = 0,
+ 									.DepthBiasClamp = 0.0f,
+@@ -724,17 +786,22 @@ ID3D12PipelineState* context::build_pipeline(
+ 		.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
+ 		.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+ 		.NumRenderTargets = 1,
+-		.RTVFormats = {DXGI_FORMAT_UNKNOWN}, // the actual format depends on the render target
+-		.DSVFormat = DXGI_FORMAT_UNKNOWN, // the actual format depends on the depth texture
++		.RTVFormats = {static_cast<DXGI_FORMAT>(key.rtv_format)},
++		.DSVFormat = use_depth ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_UNKNOWN,
+ 		.SampleDesc = {.Count = 1, .Quality = 0},
+ 		.NodeMask = 0
+ 	};
+ 
++	fprintf(stderr, "build_pipeline: pre-create-call\n");
+ 	ID3D12PipelineState* pso = nullptr;
+-	check_hresult(
+-		this->device->CreateGraphicsPipelineState(&pipeline_desc, IID_PPV_ARGS(&pso)),
+-		"CreateGraphicsPipelineState"
+-	);
++	fprintf(stderr, "build_pipeline: pre-check_hresult\n");
++	const auto hr = this->device->CreateGraphicsPipelineState(&pipeline_desc, IID_PPV_ARGS(&pso));
++	fprintf(stderr, "build_pipeline: CreateGraphicsPipelineState hr=0x%08x pso=%p\n", unsigned(hr), (void*)pso);
++	if (FAILED(hr)) {
++		dump_info_queue_messages(this->device);
++	}
++	check_hresult(hr, "CreateGraphicsPipelineState");
++	fprintf(stderr, "build_pipeline: done\n");
+ 	return pso;
+ }
+ 
+@@ -751,15 +818,19 @@ ID3D12PipelineState* context::get_or_create_pipeline(
+ 		.blend_key = this->get_blend_key(),
+ 		.depth_enabled = uint32_t(this->depth_enabled ? 1 : 0),
+ 		.textured = uint32_t(textured ? 1 : 0),
+-		.topology = uint32_t(topology)
++		.topology = uint32_t(topology),
++		.rtv_format = uint32_t(this->current_rtv_format())
+ 	};
+ 
+ 	const auto it = this->pipelines.find(key);
++	fprintf(stderr, "get_or_create_pipeline: found?=%d\n", (int)(it != this->pipelines.end()));
+ 	if (it != this->pipelines.end()) {
+ 		return it->second;
+ 	}
+ 
++	fprintf(stderr, "get_or_create_pipeline: building pipeline shader_kind=%d textured=%d\n", (int)kind, (int)textured);
+ 	const auto pso = this->build_pipeline(key, shader_has_a1(kind), vertex_hlsl, fragment_hlsl);
++	fprintf(stderr, "get_or_create_pipeline: built\n");
+ 	this->pipelines.emplace(key, pso);
+ 	return pso;
+ }
+@@ -779,18 +850,20 @@ void context::draw_indexed(
+ 	this->command_list->SetPipelineState(pso);
+ 	this->command_list->IASetPrimitiveTopology(to_topology(va.rendering_mode));
+ 
+-	// the vertex buffer (the first buffer of the vertex array; the vertex data of
+-	// all buffers is expected to have the same float4 layout)
++	// the vertex buffers (one per slot; all buffers have the same float4 layout)
+ 	{
+ 		utki::assert(!va.buffers.empty(), SL);
+-		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
+-		const auto& vb = static_cast<const vertex_buffer&>(va.buffers.front().get());
+-		const auto vbv = D3D12_VERTEX_BUFFER_VIEW{
+-			.BufferLocation = vb.gpu_va,
+-			.SizeInBytes = UINT(vb.byte_size),
+-			.StrideInBytes = UINT(vertex_stride_bytes)
+-		};
+-		this->command_list->IASetVertexBuffers(0, 1, &vbv);
++		std::vector<D3D12_VERTEX_BUFFER_VIEW> views(va.buffers.size());
++		for (size_t i = 0; i < va.buffers.size(); ++i) {
++			// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
++			const auto& vb = static_cast<const vertex_buffer&>(va.buffers[i].get());
++			views[i] = D3D12_VERTEX_BUFFER_VIEW{
++				.BufferLocation = vb.gpu_va,
++				.SizeInBytes = UINT(vb.byte_size),
++				.StrideInBytes = UINT(vertex_stride_bytes)
++			};
++		}
++		this->command_list->IASetVertexBuffers(0, UINT(views.size()), views.data());
+ 	}
+ 
+ 	// the index buffer (an empty index buffer has no GPU resource)
+@@ -899,7 +972,7 @@ rasterimage::image_variant context::readback_framebuffer_color(const ruis::rende
+ 		const auto desc = make_buffer_desc(row_pitch * h, D3D12_RESOURCE_FLAG_NONE);
+ 		check_hresult(
+ 			this->device->CreateCommittedResource(
+-				&upload_heap_properties(),
++				&readback_heap_properties(),
+ 				D3D12_HEAP_FLAG_NONE,
+ 				&desc,
+ 				D3D12_RESOURCE_STATE_COPY_DEST,
+diff --git a/src/ruis/render/directx/context.hpp b/src/ruis/render/directx/context.hpp
+index f528340..eb1b2c5 100644
+--- a/src/ruis/render/directx/context.hpp
++++ b/src/ruis/render/directx/context.hpp
+@@ -53,11 +53,13 @@ struct pipeline_key {
+ 	uint32_t depth_enabled = 0;
+ 	uint32_t textured = 0;
+ 	uint32_t topology = 0; // D3D12_PRIMITIVE_TOPOLOGY
++	uint32_t rtv_format = 0; // DXGI_FORMAT (the current render target format)
+ 
+ 	bool operator==(const pipeline_key& o) const
+ 	{
+ 		return this->shader_kind == o.shader_kind && this->blend_key == o.blend_key &&
+-			this->depth_enabled == o.depth_enabled && this->textured == o.textured && this->topology == o.topology;
++			this->depth_enabled == o.depth_enabled && this->textured == o.textured &&
++			this->topology == o.topology && this->rtv_format == o.rtv_format;
+ 	}
+ };
+ 
+@@ -77,6 +79,7 @@ struct pipeline_key_hash {
+ 		hash_combine(h, std::hash<uint32_t>()(k.depth_enabled));
+ 		hash_combine(h, std::hash<uint32_t>()(k.textured));
+ 		hash_combine(h, std::hash<uint32_t>()(k.topology));
++		hash_combine(h, std::hash<uint32_t>()(k.rtv_format));
+ 		return h;
+ 	}
+ };
+@@ -147,6 +150,10 @@ public:
+ 	// the packed key of the current blend state (for pipeline selection)
+ 	uint32_t get_blend_key() const;
+ 
++	// the DXGI_FORMAT of the current render target (the swapchain for the
++	// screen, the color texture for a frame buffer)
++	DXGI_FORMAT current_rtv_format() const;
++
+ 	// get or create a pipeline state object for the given shader + current state
+ 	ID3D12PipelineState* get_or_create_pipeline(
+ 		shader_kind kind, //
+diff --git a/src/ruis/render/directx/device.cpp b/src/ruis/render/directx/device.cpp
+index 5e9c7b4..e628bdb 100644
+--- a/src/ruis/render/directx/device.cpp
++++ b/src/ruis/render/directx/device.cpp
+@@ -21,6 +21,8 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
+ 
+ #include "device.hpp"
+ 
++#include <cstdio>
++
+ #include <stdexcept>
+ #include <vector>
+ 
+@@ -61,6 +63,18 @@ D3D_FEATURE_LEVEL pick_feature_level(IDXGIFactory1* factory, IDXGIAdapter1* adap
+ 
+ device::device()
+ {
++	// TEMPORARY: enable the D3D12 debug layer for diagnostics
++	{
++		ID3D12Debug* dbg = nullptr;
++		const auto dbg_hr = D3D12GetDebugInterface(IID_PPV_ARGS(&dbg));
++		fprintf(stderr, "D3D12GetDebugInterface hr=0x%08x dbg=%p\n", unsigned(dbg_hr), (void*)dbg);
++		if (dbg != nullptr) {
++			dbg->EnableDebugLayer();
++			fprintf(stderr, "EnableDebugLayer called\n");
++			dbg->Release();
++		}
++	}
++
+ 	IDXGIFactory1* factory = nullptr;
+ 	check_hresult(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
+ 	{
+diff --git a/src/ruis/render/directx/directx.cpp b/src/ruis/render/directx/directx.cpp
+index a1eb137..04d282d 100644
+--- a/src/ruis/render/directx/directx.cpp
++++ b/src/ruis/render/directx/directx.cpp
+@@ -21,12 +21,13 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
+ 
+ #include "directx.hpp"
+ 
++#include <algorithm>
+ #include <cstring>
+ #include <utility>
+ 
+ namespace ruis::render::directx {
+ 
+-std::vector<uint8_t> compile_hlsl(const char* source, const char* entry_point, const char* profile)
++ID3DBlob* compile_hlsl_blob(const char* source, const char* entry_point, const char* profile)
+ {
+ 	ID3DBlob* blob = nullptr;
+ 	ID3DBlob* err_blob = nullptr;
+@@ -45,20 +46,24 @@ std::vector<uint8_t> compile_hlsl(const char* source, const char* entry_point, c
+ 	);
+ 	if (FAILED(hr)) {
+ 		const auto err = err_blob != nullptr ? reinterpret_cast<const char*>(err_blob->GetBufferPointer()) : "";
+-		const auto msg = std::string("HLSL compilation failed (") + entry_point + " " + profile + "): " + err;
+-		if (err_blob != nullptr) {
+-			err_blob->Release();
+-		}
+-		throw std::runtime_error(msg);
++		if (err_blob != nullptr) { err_blob->Release(); }
++		if (blob != nullptr) { blob->Release(); }
++		throw std::runtime_error(std::string("HLSL compilation failed (") + entry_point + " " + profile + "): " + err);
+ 	}
++	if (err_blob != nullptr) { err_blob->Release(); }
++	return blob;
++}
+ 
++std::vector<uint8_t> compile_hlsl(const char* source, const char* entry_point, const char* profile)
++{
++	// compile the shader and copy the bytecode out of the returned blob
++	// (the caller keeps the blob alive for the lifetime of the pipeline;
++	// this public helper only needs the bytecode)
++	auto* blob = compile_hlsl_blob(source, entry_point, profile);
+ 	const auto size = blob->GetBufferSize();
+ 	std::vector<uint8_t> bytecode(size);
+ 	std::copy_n(static_cast<const uint8_t*>(blob->GetBufferPointer()), size, bytecode.begin());
+ 	blob->Release();
+-	if (err_blob != nullptr) {
+-		err_blob->Release();
+-	}
+ 	return bytecode;
+ }
+ 
+diff --git a/src/ruis/render/directx/directx.hpp b/src/ruis/render/directx/directx.hpp
+index b260631..bcfe4f9 100644
+--- a/src/ruis/render/directx/directx.hpp
++++ b/src/ruis/render/directx/directx.hpp
+@@ -51,9 +51,9 @@ inline void check_hresult(HRESULT hr, const char* what)
+ /**
+  * @brief The shared draw uniforms, bound as a root constant buffer view.
+  *
+- * The matrix is stored in row-major order, which is the same order that
+- * r4::matrix4 uses and the default packing order of a row-major float4x4 in
+- * HLSL, so the matrix is copied directly from r4 without any transposition.
++ * The matrix is stored in column-major order, matching the default packing
++ * of a float4x4 in an HLSL cbuffer (r4 stores row-major), so the matrix is
++ * transposed on write.
+  */
+ struct draw_uniforms {
+ 	float matrix[4][4];
+@@ -64,9 +64,11 @@ static_assert(sizeof(draw_uniforms) == 16 * sizeof(float) + 4 * sizeof(float));
+ 
+ inline void write_draw_uniforms(draw_uniforms* u, const r4::matrix4<float>& m, const r4::vector4<float>& color)
+ {
++	// r4 stores row-major, HLSL expects column-major: transpose first
++	auto t = m.tposed();
+ 	for (uint32_t r = 0; r < 4; ++r) {
+ 		for (uint32_t c = 0; c < 4; ++c) {
+-			u->matrix[r][c] = m[r][c];
++			u->matrix[r][c] = t[r][c];
+ 		}
+ 	}
+ 	u->color[0] = color.x();
+@@ -148,10 +150,11 @@ inline DXGI_FORMAT to_dxgi_format_8bit(rasterimage::format f)
+ }
+ 
+ // D3D12_RESOURCE_STATE_DEPTH_STENCIL was removed from the new SDK;
+-// it is the same combination of states as before
+-inline constexpr auto D3D12_RESOURCE_STATE_DEPTH_STENCIL = //
+-	D3D12_RESOURCE_STATE_DEPTH_WRITE | //
+-	D3D12_RESOURCE_STATE_DEPTH_READ;
++// the depth-stencil resources of this renderer are only written through the
++// depth-stencil view, so they are created in the (single) depth-write state.
++// (Read-only states cannot be combined with write states, so DEPTH_WRITE | DEPTH_READ
++// would be invalid.)
++inline constexpr auto D3D12_RESOURCE_STATE_DEPTH_STENCIL = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+ 
+ // D3D12_MAX_LOD was removed from the new SDK;
+ // it is the maximum mip level (2048) that indicates "all mip levels"
+@@ -227,6 +230,20 @@ inline const D3D12_HEAP_PROPERTIES& upload_heap_properties()
+ 	return props;
+ }
+ 
++// a readback heap (CPU-readable; the resource is created in the COPY_DEST
++// state, so it is only ever used as a copy destination)
++inline const D3D12_HEAP_PROPERTIES& readback_heap_properties()
++{
++	static const auto props = D3D12_HEAP_PROPERTIES{
++		.Type = D3D12_HEAP_TYPE_READBACK,
++		.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
++		.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
++		.CreationNodeMask = 0,
++		.VisibleNodeMask = 0
++	};
++	return props;
++}
++
+ // a transition resource barrier (the new SDK has no D3D12_RESOURCE_BARRIER::
+ // Transition() static helper)
+ inline D3D12_RESOURCE_BARRIER transition_barrier(
+@@ -245,8 +262,20 @@ inline D3D12_RESOURCE_BARRIER transition_barrier(
+ 	return b;
+ }
+ 
+-// compile an HLSL shader source at runtime (via the D3D compiler);
+-// the returned blob contains the DXIL bytecode
++/**
++ * @brief Compile one HLSL shader source at runtime (via the D3D compiler).
++ * @param source  the HLSL source
++ * @param entry_point  the entry point
++ * @param profile  the target profile (e.g. "vs_5_1")
++ * @return the compiled blob; the caller owns it and must release it.
++ * @throws std::runtime_error carrying the compiler's error message on failure.
++ */
++ID3DBlob* compile_hlsl_blob(const char* source, const char* entry_point, const char* profile);
++
++/**
++ * @brief Compile one HLSL shader source at runtime and return the DXIL bytecode.
++ * @throws std::runtime_error carrying the compiler's error message on failure.
++ */
+ std::vector<uint8_t> compile_hlsl(const char* source, const char* entry_point, const char* profile);
+ 
+ } // namespace ruis::render::directx
+diff --git a/src/ruis/render/directx/factory.cpp b/src/ruis/render/directx/factory.cpp
+index 058af79..d9246dc 100644
+--- a/src/ruis/render/directx/factory.cpp
++++ b/src/ruis/render/directx/factory.cpp
+@@ -77,15 +77,15 @@ factory::factory(const utki::shared_ref<const surface>& surface) : //
+ 
+ 		const auto static_sampler = D3D12_STATIC_SAMPLER_DESC{
+ 			.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+-			.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+-			.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+-			.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
++			.AddressU = D3D12_TEXTURE_ADDRESS_MODE_BORDER,
++			.AddressV = D3D12_TEXTURE_ADDRESS_MODE_BORDER,
++			.AddressW = D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+ 			.MipLODBias = 0.0f,
+-			.MaxAnisotropy = 1,
++			.MaxAnisotropy = 0,
+ 			.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER,
+ 			.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
+ 			.MinLOD = 0.0f,
+-			.MaxLOD = D3D12_MAX_LOD,
++			.MaxLOD = D3D12_FLOAT32_MAX,
+ 			.ShaderRegister = 0,
+ 			.RegisterSpace = 0,
+ 			.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL
+@@ -197,7 +197,7 @@ void factory::one_shot(std::function<void(ID3D12GraphicsCommandList*)> cmd) cons
+ 	const auto lists = std::array<ID3D12CommandList*, 1>{{this->upload_command_list}};
+ 	this->queue->ExecuteCommandLists(1, lists.data());
+ 
+-	this->upload_fence->Signal(++this->upload_fence_value);
++	check_hresult(this->queue->Signal(this->upload_fence, ++this->upload_fence_value), "queue Signal (upload fence)");
+ 	check_hresult(
+ 		this->upload_fence->SetEventOnCompletion(this->upload_fence_value, this->upload_fence_event),
+ 		"fence SetEvent"
+@@ -414,7 +414,7 @@ void factory::upload_texture(texture_2d* t) const
+ 				&upload_heap_properties(),
+ 				D3D12_HEAP_FLAG_NONE,
+ 				&desc,
+-				D3D12_RESOURCE_STATE_COMMON,
++				D3D12_RESOURCE_STATE_GENERIC_READ,
+ 				nullptr,
+ 				IID_PPV_ARGS(&upload)
+ 			),
+diff --git a/src/ruis/render/directx/index_buffer.cpp b/src/ruis/render/directx/index_buffer.cpp
+index 9da1abe..0c2886b 100644
+--- a/src/ruis/render/directx/index_buffer.cpp
++++ b/src/ruis/render/directx/index_buffer.cpp
+@@ -96,7 +96,7 @@ void index_buffer::upload(utki::span<const uint8_t> data, DXGI_FORMAT fmt, UINT
+ 					&upload_heap_properties(),
+ 					D3D12_HEAP_FLAG_NONE,
+ 					&desc,
+-					D3D12_RESOURCE_STATE_COMMON,
++					D3D12_RESOURCE_STATE_GENERIC_READ,
+ 					nullptr,
+ 					IID_PPV_ARGS(&upload)
+ 				),
+@@ -111,13 +111,13 @@ void index_buffer::upload(utki::span<const uint8_t> data, DXGI_FORMAT fmt, UINT
+ 
+ 		dx_f.one_shot([&](ID3D12GraphicsCommandList* cmd) {
+ 			const auto barrier1 =
+-				transition_barrier(upload, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
++				transition_barrier(upload, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COPY_SOURCE);
+ 			cmd->ResourceBarrier(1, &barrier1);
+ 			cmd->CopyBufferRegion(this->resource, 0, upload, 0, UINT64(byte_size));
+ 			const auto barrier2 = transition_barrier(
+ 				this->resource,
+ 				D3D12_RESOURCE_STATE_COPY_DEST,
+-				D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
++				D3D12_RESOURCE_STATE_INDEX_BUFFER
+ 			);
+ 			cmd->ResourceBarrier(1, &barrier2);
+ 		});
+diff --git a/src/ruis/render/directx/sdk_prelude.hpp b/src/ruis/render/directx/sdk_prelude.hpp
+index 9a94193..5b6f184 100644
+--- a/src/ruis/render/directx/sdk_prelude.hpp
++++ b/src/ruis/render/directx/sdk_prelude.hpp
+@@ -43,6 +43,7 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
+ #endif
+ 
+ #include <d3d12.h>
++#include <d3d12sdklayers.h>
+ #include <d3dcompiler.h>
+ #include <dxgi1_6.h>
+ 
+diff --git a/src/ruis/render/directx/shaders/shader_common.cpp b/src/ruis/render/directx/shaders/shader_common.cpp
+index 9503a3b..0b6f749 100644
+--- a/src/ruis/render/directx/shaders/shader_common.cpp
++++ b/src/ruis/render/directx/shaders/shader_common.cpp
+@@ -24,10 +24,15 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
+ #include <utility>
+ 
+ #include "../context.hpp"
++
++#include <cstdio>
+ #include "../texture_2d.hpp"
+ 
+ namespace ruis::render::directx {
+ 
++static void debug_print(const char* msg) { std::fprintf(stderr, "%s\n", msg); }
++
++
+ void directx_shader_render(
+ 	shader_kind kind,
+ 	const char* vertex_hlsl,
+@@ -46,13 +51,16 @@ void directx_shader_render(
+ 		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "assert(dynamic_cast) done above")
+ 		static_cast<context&>(cur);
+ 
++	debug_print("draw: pre-ensure_frame_began");
+ 	// make sure the frame is begun (the back buffer is acquired and the command
+ 	// list is reset)
+ 	ctx.ensure_frame_began();
++	debug_print("draw: post-ensure_frame_began");
+ 
+ 	// skip drawing if the viewport is zero-sized (e.g. resource loader context)
+ 	{
+ 		const auto& vp = ctx.get_viewport();
++		fprintf(stderr, "draw: viewport = (%u %u)(%u %u)\n", vp.p.x(), vp.p.y(), vp.d.x(), vp.d.y());
+ 		if (vp.d.x() == 0 || vp.d.y() == 0) {
+ 			return;
+ 		}
+@@ -63,6 +71,7 @@ void directx_shader_render(
+ 	write_draw_uniforms(&u, m, color);
+ 
+ 	// get or create the pipeline state object for the current state
++	debug_print("draw: pre-pipeline");
+ 	const auto pso = ctx.get_or_create_pipeline(
+ 		kind,
+ 		shader_has_texture(kind),
+@@ -71,7 +80,9 @@ void directx_shader_render(
+ 		fragment_hlsl
+ 	);
+ 
++	debug_print("draw: pre-draw_indexed");
+ 	ctx.draw_indexed(pso, va, texture, u);
++	debug_print("draw: post-draw_indexed");
+ }
+ 
+ } // namespace ruis::render::directx
+diff --git a/src/ruis/render/directx/shaders/shader_common.hpp b/src/ruis/render/directx/shaders/shader_common.hpp
+index 0d95cd6..2ae7ab0 100644
+--- a/src/ruis/render/directx/shaders/shader_common.hpp
++++ b/src/ruis/render/directx/shaders/shader_common.hpp
+@@ -66,6 +66,18 @@ constexpr DXGI_FORMAT a1_format(shader_kind k)
+ 	}
+ }
+ 
++// the semantic name of the a1 attribute (used in the vertex input layout)
++constexpr const char* a1_semantic(shader_kind k)
++{
++	switch (k) {
++		case shader_kind::pos_clr:
++			return "COLOR";
++		default:
++			// the textured shaders and the luminance shader declare it as TEXCOORD
++			return "TEXCOORD";
++	}
++}
++
+ // map the VAO's rendering mode to a DirectX primitive topology
+ inline D3D12_PRIMITIVE_TOPOLOGY to_topology(ruis::render::vertex_array::mode m)
+ {
+diff --git a/src/ruis/render/directx/shaders/shader_src.hpp b/src/ruis/render/directx/shaders/shader_src.hpp
+index ea38d7f..0a556cf 100644
+--- a/src/ruis/render/directx/shaders/shader_src.hpp
++++ b/src/ruis/render/directx/shaders/shader_src.hpp
+@@ -22,7 +22,7 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
+ /*
+  * The HLSL sources of the renderer's shaders.
+  * They are compiled to DXIL at runtime with the D3D compiler (see
+- * directx::compile_hlsl()).
++ * directx::compile_hlsl_blob(), which is what the renderer uses).
+  *
+  * The per-draw uniforms (the transformation matrix and the color) are passed
+  * as root 32-bit constants in register b0: first a float4x4 matrix (16 floats),
+@@ -45,18 +45,24 @@ namespace ruis::render::directx {
+ // ============== color =========
+ 
+ static const char* hlsl_shader_color_vertex = R"HLSL(
+-RootConstants<FLOAT4X4>[1] draw_matrix : register(b0);
+-RootConstants<FLOAT4>[1] draw_color : register(b16);
++cbuffer DrawConstants : register(b0)
++{
++	float4x4 draw_matrix;
++	float4 draw_color;
++};
+ 
+ float4 main(float4 pos : POSITION) : SV_POSITION
+ {
+-	return draw_matrix * pos;
++	return mul(draw_matrix, pos);
+ }
+ )HLSL";
+ 
+ static const char* hlsl_shader_color_fragment = R"HLSL(
+-RootConstants<FLOAT4X4>[1] draw_matrix : register(b0);
+-RootConstants<FLOAT4>[1] draw_color : register(b16);
++cbuffer DrawConstants : register(b0)
++{
++	float4x4 draw_matrix;
++	float4 draw_color;
++};
+ 
+ float4 main() : SV_Target
+ {
+@@ -68,8 +74,11 @@ float4 main() : SV_Target
+ // ============== pos_clr =======
+ 
+ static const char* hlsl_shader_pos_clr_vertex = R"HLSL(
+-RootConstants<FLOAT4X4>[1] draw_matrix : register(b0);
+-RootConstants<FLOAT4>[1] draw_color : register(b16);
++cbuffer DrawConstants : register(b0)
++{
++	float4x4 draw_matrix;
++	float4 draw_color;
++};
+ 
+ struct VS_OUT
+ {
+@@ -80,14 +89,19 @@ struct VS_OUT
+ VS_OUT main(float4 pos : POSITION, float4 col : COLOR)
+ {
+ 	VS_OUT o;
+-	o.pos = draw_matrix * pos;
++	o.pos = mul(draw_matrix, pos);
+ 	o.col = col;
+ 	return o;
+ }
+ )HLSL";
+ 
+ static const char* hlsl_shader_pos_clr_fragment = R"HLSL(
+-float4 main(float4 col : COLOR) : SV_Target
++// NOTE: the VS outputs SV_POSITION at hardware register 0 and any
++// arbitrary semantic (e.g. TEXCOORD/COLOR) at register 1. The fragment shader
++// must declare SV_POSITION as an (unused) input so its arbitrary semantic
++// lines up at the same hardware register as the VS output; otherwise pipeline
++// creation fails with E_INVALIDARG ("mismatched hardware registers").
++float4 main(float4 pos : SV_POSITION, float4 col : COLOR) : SV_Target
+ {
+ 	return col;
+ }
+@@ -97,8 +111,11 @@ float4 main(float4 col : COLOR) : SV_Target
+ // ============== pos_tex =======
+ 
+ static const char* hlsl_shader_pos_tex_vertex = R"HLSL(
+-RootConstants<FLOAT4X4>[1] draw_matrix : register(b0);
+-RootConstants<FLOAT4>[1] draw_color : register(b16);
++cbuffer DrawConstants : register(b0)
++{
++	float4x4 draw_matrix;
++	float4 draw_color;
++};
+ 
+ struct VS_OUT
+ {
+@@ -109,20 +126,28 @@ struct VS_OUT
+ VS_OUT main(float4 pos : POSITION, float2 uv : TEXCOORD)
+ {
+ 	VS_OUT o;
+-	o.pos = draw_matrix * pos;
++	o.pos = mul(draw_matrix, pos);
+ 	o.uv = uv;
+ 	return o;
+ }
+ )HLSL";
+ 
+ static const char* hlsl_shader_pos_tex_fragment = R"HLSL(
+-RootConstants<FLOAT4X4>[1] draw_matrix : register(b0);
+-RootConstants<FLOAT4>[1] draw_color : register(b16);
++cbuffer DrawConstants : register(b0)
++{
++	float4x4 draw_matrix;
++	float4 draw_color;
++};
+ 
+ Texture2D<float4> tex0 : register(t0);
+ SamplerState samp0 : register(s0);
+ 
+-float4 main(float2 uv : TEXCOORD) : SV_Target
++// NOTE: the VS outputs SV_POSITION at hardware register 0 and any
++// arbitrary semantic (e.g. TEXCOORD/COLOR) at register 1. The fragment shader
++// must declare SV_POSITION as an (unused) input so its arbitrary semantic
++// lines up at the same hardware register as the VS output; otherwise pipeline
++// creation fails with E_INVALIDARG ("mismatched hardware registers").
++float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD) : SV_Target
+ {
+ 	return tex0.Sample(samp0, uv) * draw_color;
+ }
+@@ -140,13 +165,21 @@ static const char* hlsl_shader_color_pos_tex_fragment = hlsl_shader_pos_tex_frag
+ static const char* hlsl_shader_color_pos_tex_alpha_vertex = hlsl_shader_pos_tex_vertex;
+ 
+ static const char* hlsl_shader_color_pos_tex_alpha_fragment = R"HLSL(
+-RootConstants<FLOAT4X4>[1] draw_matrix : register(b0);
+-RootConstants<FLOAT4>[1] draw_color : register(b16);
++cbuffer DrawConstants : register(b0)
++{
++	float4x4 draw_matrix;
++	float4 draw_color;
++};
+ 
+ Texture2D<float4> tex0 : register(t0);
+ SamplerState samp0 : register(s0);
+ 
+-float4 main(float2 uv : TEXCOORD) : SV_Target
++// NOTE: the VS outputs SV_POSITION at hardware register 0 and any
++// arbitrary semantic (e.g. TEXCOORD/COLOR) at register 1. The fragment shader
++// must declare SV_POSITION as an (unused) input so its arbitrary semantic
++// lines up at the same hardware register as the VS output; otherwise pipeline
++// creation fails with E_INVALIDARG ("mismatched hardware registers").
++float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD) : SV_Target
+ {
+ 	return float4(draw_color.xyz, draw_color.w * tex0.Sample(samp0, uv).r);
+ }
+@@ -156,8 +189,11 @@ float4 main(float2 uv : TEXCOORD) : SV_Target
+ // ============== color_pos_lum =
+ 
+ static const char* hlsl_shader_color_pos_lum_vertex = R"HLSL(
+-RootConstants<FLOAT4X4>[1] draw_matrix : register(b0);
+-RootConstants<FLOAT4>[1] draw_color : register(b16);
++cbuffer DrawConstants : register(b0)
++{
++	float4x4 draw_matrix;
++	float4 draw_color;
++};
+ 
+ struct VS_OUT
+ {
+@@ -168,17 +204,25 @@ struct VS_OUT
+ VS_OUT main(float4 pos : POSITION, float lum : TEXCOORD)
+ {
+ 	VS_OUT o;
+-	o.pos = draw_matrix * pos;
++	o.pos = mul(draw_matrix, pos);
+ 	o.lum = lum;
+ 	return o;
+ }
+ )HLSL";
+ 
+ static const char* hlsl_shader_color_pos_lum_fragment = R"HLSL(
+-RootConstants<FLOAT4X4>[1] draw_matrix : register(b0);
+-RootConstants<FLOAT4>[1] draw_color : register(b16);
++cbuffer DrawConstants : register(b0)
++{
++	float4x4 draw_matrix;
++	float4 draw_color;
++};
+ 
+-float4 main(float lum : TEXCOORD) : SV_Target
++// NOTE: the VS outputs SV_POSITION at hardware register 0 and any
++// arbitrary semantic (e.g. TEXCOORD/COLOR) at register 1. The fragment shader
++// must declare SV_POSITION as an (unused) input so its arbitrary semantic
++// lines up at the same hardware register as the VS output; otherwise pipeline
++// creation fails with E_INVALIDARG ("mismatched hardware registers").
++float4 main(float4 pos : SV_POSITION, float lum : TEXCOORD) : SV_Target
+ {
+ 	return float4(draw_color.xyz, draw_color.w * lum);
+ }
+diff --git a/src/ruis/render/directx/texture_2d.cpp b/src/ruis/render/directx/texture_2d.cpp
+index 4b9cfa9..d1b0857 100644
+--- a/src/ruis/render/directx/texture_2d.cpp
++++ b/src/ruis/render/directx/texture_2d.cpp
+@@ -82,10 +82,10 @@ texture_2d::texture_2d(
+ 			.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+ 			.NodeMask = 0
+ 		};
+-		check_hresult(
+-			device->CreateDescriptorHeap(&srv_desc, IID_PPV_ARGS(&this->srv_heap)),
+-			"CreateDescriptorHeap (srv)"
+-		);
++		{
++			const auto hr = device->CreateDescriptorHeap(&srv_desc, IID_PPV_ARGS(&this->srv_heap));
++			check_hresult(hr, "CreateDescriptorHeap (srv)");
++		}
+ 
+ 		const auto rtv_desc = D3D12_DESCRIPTOR_HEAP_DESC{
+ 			.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+@@ -156,7 +156,7 @@ texture_2d::texture_2d(
+ 			const auto barrier2 = transition_barrier(
+ 				this->resource,
+ 				D3D12_RESOURCE_STATE_RENDER_TARGET,
+-				D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
++				D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+ 			);
+ 			cmd->ResourceBarrier(1, &barrier2);
+ 		});
+@@ -196,7 +196,7 @@ void texture_2d::record_upload_commands(ID3D12GraphicsCommandList* cmd, ID3D12Re
+ 	// is needed before the copy; the upload buffer needs to transition to
+ 	// COPY_SOURCE
+ 	const auto barrier1 =
+-		transition_barrier(upload_buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
++		transition_barrier(upload_buffer, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COPY_SOURCE);
+ 	cmd->ResourceBarrier(1, &barrier1);
+ 
+ 	// the new SDK has no CopyBufferToTexture(); use CopyTextureRegion with a
+@@ -227,13 +227,15 @@ void texture_2d::record_upload_commands(ID3D12GraphicsCommandList* cmd, ID3D12Re
+ 		cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+ 	}
+ 
+-	// the texture is used both as a render target (frame buffers) and as a
+-	// sampled texture, so transition to both states at once
+-	const auto barrier2 = transition_barrier(
+-		this->resource,
+-		D3D12_RESOURCE_STATE_COPY_DEST,
+-		D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+-	);
++	// the texture is used as a sampled texture; the render-target state is
++	// applied when the resource is bound as a render target (frame buffers),
++	// since read-only and write states cannot be combined in one state mask
++	const auto barrier2 =
++		transition_barrier(
++			this->resource,
++			D3D12_RESOURCE_STATE_COPY_DEST,
++			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
++		);
+ 	cmd->ResourceBarrier(1, &barrier2);
+ }
+ 
+diff --git a/src/ruis/render/directx/vertex_buffer.cpp b/src/ruis/render/directx/vertex_buffer.cpp
+index 0fece43..6a4988e 100644
+--- a/src/ruis/render/directx/vertex_buffer.cpp
++++ b/src/ruis/render/directx/vertex_buffer.cpp
+@@ -57,17 +57,15 @@ vertex_buffer::vertex_buffer(
+ 			"CreateCommittedResource (vertex buffer, size=%u)",
+ 			UINT(this->byte_size)
+ 		);
+-		check_hresult(
+-			device->CreateCommittedResource(
+-				&default_heap_properties(),
+-				D3D12_HEAP_FLAG_NONE,
+-				&desc,
+-				D3D12_RESOURCE_STATE_COPY_DEST,
+-				nullptr,
+-				IID_PPV_ARGS(&this->resource)
+-			),
+-			vbuf_msg
++		const auto hr = device->CreateCommittedResource(
++			&default_heap_properties(),
++			D3D12_HEAP_FLAG_NONE,
++			&desc,
++			D3D12_RESOURCE_STATE_COPY_DEST,
++			nullptr,
++			IID_PPV_ARGS(&this->resource)
+ 		);
++		check_hresult(hr, vbuf_msg);
+ 		this->gpu_va = this->resource->GetGPUVirtualAddress();
+ 	}
+ 
+@@ -81,7 +79,7 @@ vertex_buffer::vertex_buffer(
+ 					&upload_heap_properties(),
+ 					D3D12_HEAP_FLAG_NONE,
+ 					&desc,
+-					D3D12_RESOURCE_STATE_COMMON,
++					D3D12_RESOURCE_STATE_GENERIC_READ,
+ 					nullptr,
+ 					IID_PPV_ARGS(&upload)
+ 				),
+@@ -96,7 +94,7 @@ vertex_buffer::vertex_buffer(
+ 
+ 		dx_f.one_shot([&](ID3D12GraphicsCommandList* cmd) {
+ 			const auto barrier1 =
+-				transition_barrier(upload, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
++				transition_barrier(upload, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COPY_SOURCE);
+ 			cmd->ResourceBarrier(1, &barrier1);
+ 			cmd->CopyBufferRegion(this->resource, 0, upload, 0, UINT64(this->byte_size));
+ 			const auto barrier2 = transition_barrier(

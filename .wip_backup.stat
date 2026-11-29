@@ -1,0 +1,14 @@
+ src/ruis/render/directx/context.cpp               | 191 +++++++++++++++-------
+ src/ruis/render/directx/context.hpp               |   9 +-
+ src/ruis/render/directx/device.cpp                |  14 ++
+ src/ruis/render/directx/directx.cpp               |  23 ++-
+ src/ruis/render/directx/directx.hpp               |  49 ++++--
+ src/ruis/render/directx/factory.cpp               |  14 +-
+ src/ruis/render/directx/index_buffer.cpp          |   6 +-
+ src/ruis/render/directx/sdk_prelude.hpp           |   1 +
+ src/ruis/render/directx/shaders/shader_common.cpp |  11 ++
+ src/ruis/render/directx/shaders/shader_common.hpp |  12 ++
+ src/ruis/render/directx/shaders/shader_src.hpp    |  94 ++++++++---
+ src/ruis/render/directx/texture_2d.cpp            |  28 ++--
+ src/ruis/render/directx/vertex_buffer.cpp         |  22 ++-
+ 13 files changed, 335 insertions(+), 139 deletions(-)

@@ -737,6 +737,10 @@ ID3D12PipelineState* context::build_pipeline(
 	return pso;
 }
 
+// NOTE: D3D12 did not support triangle fans for a long time, but the later
+// DirectX versions re-introduced it. So the support cannot be assumed from the
+// headers or the SDK version: it must be checked on the device at runtime via
+// CheckFeatureSupport (D3D12_FEATURE_DATA_D3D12_OPTIONS15 / TriangleFanSupported).
 bool context::triangle_fan_supported() const
 {
 	if (!this->triangle_fan_supported_checked) {
@@ -749,7 +753,8 @@ bool context::triangle_fan_supported() const
 		);
 		this->triangle_fan_supported_cache = SUCCEEDED(hr) && options.TriangleFanSupported != FALSE;
 #else
-		// this toolchain does not declare OPTIONS15: conservative -> no triangle fan
+		// this toolchain does not declare OPTIONS15 at all: treat triangle fan as
+		// unsupported (the check is conservative)
 		this->triangle_fan_supported_cache = false;
 #endif
 		this->triangle_fan_supported_checked = true;
@@ -757,6 +762,8 @@ bool context::triangle_fan_supported() const
 	return this->triangle_fan_supported_cache;
 }
 
+// runtime gate for the triangle fan mode: if the device reports that triangle fan is
+// not supported, throw instead of failing silently deeper in the render pipeline
 void context::check_topology_supported(ruis::render::vertex_array::mode m) const
 {
 	if (m == ruis::render::vertex_array::mode::triangle_fan && !this->triangle_fan_supported()) {
