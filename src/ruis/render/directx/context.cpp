@@ -525,16 +525,20 @@ void context::clear_framebuffer_stencil()
 
 r4::vector2<uint32_t> context::to_window_coords(const ruis::vec2& point) const
 {
-	// NDC -> window space using the swapchain (physical) dimensions
-	const auto dims = this->window_dims.to<ruis::real>();
-	// clamp the result to the window bounds (same as the GL variant): without the
-	// clamp a point outside the window would produce a negative value which, when
+	// NDC -> window space. The window coordinate system is top-left origin
+	// (x right, y down): framework top-left (NDC y = +1) maps to (0, 0),
+	// so y is flipped. The rect is computed in the viewport's coordinate frame.
+	const auto& vp = this->viewport;
+	const auto dims = vp.d.to<ruis::real>();
+	// clamp the result to the viewport bounds (same as the GL variant): without the
+	// clamp a point outside the viewport would produce a negative value which, when
 	// cast to uint32_t, wraps around to a huge number and corrupts the scissor
 	// rectangle (the widget's contents would disappear instead of being clipped)
-	auto res = (point + ruis::vec2(1, 1)) * ndc_to_unit_scale;
+	auto res = ruis::vec2(point.x() + 1, 1 - point.y()) * ndc_to_unit_scale;
 	res.comp_multiply(dims);
 	res = min(dims, max(res, ruis::vec2(0, 0)));
-	return round(res).to<uint32_t>();
+	res = round(res) + vp.p.to<ruis::real>();
+	return res.to<uint32_t>();
 }
 
 bool context::is_scissor_enabled() const noexcept
@@ -878,11 +882,12 @@ void context::draw_indexed(
 		};
 		this->command_list->RSSetScissorRects(1, &scissor_desc);
 	} else {
+		const auto vp = this->viewport;
 		const auto scissor_desc = D3D12_RECT{
-			.left = 0,
-			.top = 0,
-			.right = LONG(this->window_dims.x()),
-			.bottom = LONG(this->window_dims.y())
+			.left = LONG(vp.p.x()),
+			.top = LONG(vp.p.y()),
+			.right = LONG(vp.p.x() + vp.d.x()),
+			.bottom = LONG(vp.p.y() + vp.d.y())
 		};
 		this->command_list->RSSetScissorRects(1, &scissor_desc);
 	}
