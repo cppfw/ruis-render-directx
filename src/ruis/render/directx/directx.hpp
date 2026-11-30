@@ -156,11 +156,21 @@ inline DXGI_FORMAT to_dxgi_format_8bit(rasterimage::format f)
 // would be invalid.)
 inline constexpr auto D3D12_RESOURCE_STATE_DEPTH_STENCIL = D3D12_RESOURCE_STATE_DEPTH_WRITE;
 
-// The triangle fan primitive topology (value 6). The official Windows SDK
-// declares it as a named constant (D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN); the
-// mingw-w64 headers do not, so keep a local constant with the documented value
-// there. The device support is still conditional and checked at runtime via
-// CheckFeatureSupport (see context::triangle_fan_supported()).
+// The triangle fan primitive topology (value 6).
+//
+// The guard exists because the two header sets disagree about the named
+// constant: the official Windows SDK declares D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN,
+// but the mingw-w64 headers do not, so naming it unconditionally would fail to
+// compile under mingw. __MINGW32__/__MINGW64__ is the only reliable way to tell
+// the two apart at preprocessor time (the MSVC frontend is signaled by _MSC_VER,
+// which mingw-w64 never defines; CFG_COMPILER from utki/config.hpp would
+// mis-detect mingw, as it is only the GCC/MSVC/clang split, not the
+// SDK-vs-mingw-w64 split, and MSVC is upstream of this header).
+//
+// The documented value for triangle fan is 6, so the fallback is spelled out
+// explicitly instead of referencing the unavailable constant. This is only
+// needed to compile; support is still conditional and is checked per device at
+// runtime via CheckFeatureSupport (see context::triangle_fan_supported()).
 #if defined(__MINGW32__) || defined(__MINGW64__)
 inline constexpr D3D12_PRIMITIVE_TOPOLOGY d3d12_topology_triangle_fan = static_cast<D3D12_PRIMITIVE_TOPOLOGY>(6);
 #else
