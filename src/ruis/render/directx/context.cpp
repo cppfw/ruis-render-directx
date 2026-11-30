@@ -515,7 +515,7 @@ void context::clear_framebuffer_depth()
 	} else {
 		return; // no depth texture to clear
 	}
-	this->command_list->ClearDepthStencilView(dsv_handle, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
+	this->command_list->ClearDepthStencilView(dsv_handle, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
 }
 
 void context::clear_framebuffer_stencil()
