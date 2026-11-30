@@ -815,6 +815,11 @@ void context::draw_indexed(
 	const draw_uniforms& uniforms
 )
 {
+	// the render target (bind unconditionally so the command list's output merger
+	// always reflects the current framebuffer — a previous cache render pass may have
+	// bound the cache framebuffer's RTV, which must be re-pointed at the screen here)
+	this->bind_render_target();
+
 	// the pipeline
 	this->command_list->SetGraphicsRootSignature(this->root_signature);
 	this->command_list->SetPipelineState(pso);
