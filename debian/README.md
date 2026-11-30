@@ -13,6 +13,7 @@ primary location for the version** of this renderer: the CI
 `debian/changelog` and applies it to the msys2/vcpkg/doxygen/pkg-config
 packages, even though only the Windows builds of them are actually produced.
 
-* `changelog` — the placeholder Debian changelog holding the project
-  version (the first line of the file is parsed by the ci tooling; keep the
-  `(major.minor.patch[-rev])` form in that line).
+* `changelog` — the project's actual changelog, in the standard Debian changelog format
+  (release line in `(major.minor.patch[-rev])` form, one bullet per entry,
+  `-- Author <email>  Date Time` footer line). The ci tooling parses the
+  first line for the version; keep that line's format.

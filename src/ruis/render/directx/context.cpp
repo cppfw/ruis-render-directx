@@ -672,7 +672,8 @@ ID3D12PipelineState* context::build_pipeline(
 	const char* fragment_hlsl
 )
 {
-	// compile the shaders to DXIL (the blobs are kept alive in shader_blobs)
+	// compile the shaders to DXIL (the blobs are kept alive in shader_blobs).
+	// vs_5_1/ps_5_1 is chosen because not all drivers support vs_6_0/ps_6_0.
 	auto* vs_blob = this->compile_shader(vertex_hlsl, "main", "vs_5_1");
 	auto* fs_blob = this->compile_shader(fragment_hlsl, "main", "ps_5_1");
 
