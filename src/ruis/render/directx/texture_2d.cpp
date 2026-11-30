@@ -162,6 +162,7 @@ texture_2d::texture_2d(
 		});
 		dx_f.one_shot_finish();
 		this->uploaded = true;
+		this->current_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	}
 }
 
@@ -235,6 +236,7 @@ void texture_2d::record_upload_commands(ID3D12GraphicsCommandList* cmd, ID3D12Re
 		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
 	);
 	cmd->ResourceBarrier(1, &barrier2);
+	this->current_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 }
 
 UINT64 texture_2d::staging_row_pitch() const

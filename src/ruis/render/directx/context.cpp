@@ -449,6 +449,22 @@ D3D12_CPU_DESCRIPTOR_HANDLE context::get_color_rtv() const
 
 void context::bind_render_target()
 {
+	// an offscreen frame buffer's color texture must be in the RENDER_TARGET
+	// state before it can be rendered to. The texture may be sampled (PSR) by
+	// a previous use, so record the transition here (once per frame per target).
+	if (this->current_fb != nullptr && this->current_fb->color != nullptr) {
+		auto& color = static_cast<texture_2d&>(*this->current_fb->color);
+		if (color.current_state != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+			const auto barrier = transition_barrier(
+				color.resource,
+				color.current_state,
+				D3D12_RESOURCE_STATE_RENDER_TARGET
+			);
+			this->command_list->ResourceBarrier(1, &barrier);
+			color.current_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+		}
+	}
+
 	const auto rtv = this->get_color_rtv();
 
 	D3D12_CPU_DESCRIPTOR_HANDLE dsv_handle = {};
@@ -488,7 +504,24 @@ utki::shared_ref<ruis::render::frame_buffer> context::make_framebuffer( //
 
 void context::set_framebuffer_internal(ruis::render::frame_buffer* fb)
 {
+	auto* old = this->current_fb;
 	this->current_fb = fb;
+	if (old != nullptr && old != fb) {
+		// the old offscreen frame buffer was rendered into; make its color texture
+		// ready to sample again (a later re-bind will transition it back)
+		if (old->color != nullptr) {
+			auto& color = static_cast<texture_2d&>(*old->color);
+			if (color.current_state == D3D12_RESOURCE_STATE_RENDER_TARGET) {
+				const auto barrier = transition_barrier(
+					color.resource,
+					D3D12_RESOURCE_STATE_RENDER_TARGET,
+					D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+				);
+				this->command_list->ResourceBarrier(1, &barrier);
+				color.current_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+			}
+		}
+	}
 }
 
 void context::clear_framebuffer_color()
@@ -918,15 +951,18 @@ rasterimage::image_variant context::readback_framebuffer_color(const ruis::rende
 	this->ensure_frame_began();
 
 	// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
-	const auto& color = static_cast<const texture_2d&>(*fb.color);
+	auto& color = static_cast<texture_2d&>(*fb.color);
 
 	const auto w = uint32_t(fb.dims().x());
 	const auto h = uint32_t(fb.dims().y());
 	// the D3D12 texture row pitch must be 256-byte aligned
 	const auto row_pitch = (UINT64(w) * 4 + 255) & ~(UINT64)255;
 
-	// the readback buffer (GPU-visible heap)
-	ID3D12Resource* gpu_readback = nullptr;
+	// a single readback-heap buffer (GPU-accessible and CPU-readable); the texture
+	// is copied into it directly, and the pixels are then read back from it.
+	// (a DEFAULT-heap buffer would not be CPU-readable, which is why a readback heap
+	// is used)
+	ID3D12Resource* readback = nullptr;
 	{
 		const auto desc = make_buffer_desc(row_pitch * h, D3D12_RESOURCE_FLAG_NONE);
 		check_hresult(
@@ -936,59 +972,48 @@ rasterimage::image_variant context::readback_framebuffer_color(const ruis::rende
 				&desc,
 				D3D12_RESOURCE_STATE_COPY_DEST,
 				nullptr,
-				IID_PPV_ARGS(&gpu_readback)
+				IID_PPV_ARGS(&readback)
 			),
 			"CreateCommittedResource (readback)"
 		);
 	}
 
-	// the CPU-visible readback buffer
-	ID3D12Resource* cpu_readback = nullptr;
+	// record the readback command
 	{
-		const auto desc = make_buffer_desc(row_pitch * h, D3D12_RESOURCE_FLAG_NONE);
-		check_hresult(
-			this->device->CreateCommittedResource(
-				&default_heap_properties(),
-				D3D12_HEAP_FLAG_NONE,
-				&desc,
-				D3D12_RESOURCE_STATE_COPY_DEST,
-				nullptr,
-				IID_PPV_ARGS(&cpu_readback)
-			),
-			"CreateCommittedResource (cpu readback)"
-		);
-	}
-
-	// record the readback commands
-	{
-		{
-			// the new SDK has no CopyTextureToBuffer(); use CopyTextureRegion with a
-			// buffer destination (row pitch and size come from the allocation above)
-			// the destination is a buffer, described as a placed footprint with the
-			// pitch the buffer was allocated with
-			const auto dst = D3D12_TEXTURE_COPY_LOCATION{
-				.pResource = gpu_readback,
-				.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-				.PlacedFootprint = {
-									.Offset = 0,
-									.Footprint = {
-						.Format = DXGI_FORMAT_R8G8B8A8_UNORM,
-						.Width = UINT(w),
-						.Height = UINT(h),
-						.Depth = 1,
-						.RowPitch = UINT(SIZE_T(row_pitch))
-					}
+		// the new SDK has no CopyTextureToBuffer(); use CopyTextureRegion with a
+		// buffer destination (row pitch and size come from the allocation above)
+		// the destination is a buffer, described as a placed footprint with the
+		// pitch the buffer was allocated with
+		const auto dst = D3D12_TEXTURE_COPY_LOCATION{
+			.pResource = readback,
+			.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+			.PlacedFootprint = {
+				.Offset = 0,
+				.Footprint = {
+					.Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+					.Width = UINT(w),
+					.Height = UINT(h),
+					.Depth = 1,
+					.RowPitch = UINT(SIZE_T(row_pitch))
 				}
-			};
-			const auto src = D3D12_TEXTURE_COPY_LOCATION{
-				.pResource = color.resource,
-				.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-				.SubresourceIndex = 0
-			};
-			const auto box = D3D12_BOX{0, 0, 0, UINT(w), UINT(h), 1};
-			this->command_list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+			}
+		};
+		const auto src = D3D12_TEXTURE_COPY_LOCATION{
+			.pResource = color.resource,
+			.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+			.SubresourceIndex = 0
+		};
+		const auto box = D3D12_BOX{0, 0, 0, UINT(w), UINT(h), 1};
+		const auto barrier = transition_barrier(
+			color.resource,
+			color.current_state,
+			D3D12_RESOURCE_STATE_COPY_SOURCE
+		);
+		if (color.current_state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+			this->command_list->ResourceBarrier(1, &barrier);
+			color.current_state = D3D12_RESOURCE_STATE_COPY_SOURCE;
 		}
-		this->command_list->CopyBufferRegion(cpu_readback, 0, gpu_readback, 0, row_pitch * h);
+		this->command_list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
 	}
 
 	// submit the frame and wait for the GPU to finish
@@ -1002,7 +1027,7 @@ rasterimage::image_variant context::readback_framebuffer_color(const ruis::rende
 		const auto pitch = row_pitch;
 		D3D12_RANGE read_range{0, SIZE_T(pitch * h)};
 		void* mapped = nullptr;
-		check_hresult(cpu_readback->Map(0, &read_range, &mapped), "Map (cpu readback)");
+		check_hresult(readback->Map(0, &read_range, &mapped), "Map (cpu readback)");
 		auto* dst = pixels.data();
 		auto* src = static_cast<const uint8_t*>(mapped);
 		for (size_t y = 0; y < SIZE_T(h); ++y) {
@@ -1010,11 +1035,10 @@ rasterimage::image_variant context::readback_framebuffer_color(const ruis::rende
 			dst += SIZE_T(row_pitch);
 			src += SIZE_T(pitch);
 		}
-		cpu_readback->Unmap(0, nullptr);
+		readback->Unmap(0, nullptr);
 	}
 
-	gpu_readback->Release();
-	cpu_readback->Release();
+	readback->Release();
 
 	// the pixels are in RGBA8 format, stored top-to-bottom (row 0 = top), which is
 	// already the conventional top-down order, so no flip is needed
