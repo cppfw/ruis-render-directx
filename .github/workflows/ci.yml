@@ -122,7 +122,7 @@ jobs:
       run: |
         cd build/vcpkg/test
         ./${{ matrix.config }}/test.exe
-    - name: deploy vcpkg port for deploy
+    - name: deploy vcpkg port
       # bootstrap a fresh upstream vcpkg (windows vcpkg) for the deploy leg,
       # because the vcpkg bundled with the windows runners is too old to handle
       # the published vcpkg registry
