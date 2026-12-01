@@ -434,9 +434,9 @@ void context::swap_frame_buffers()
 
 D3D12_CPU_DESCRIPTOR_HANDLE context::get_color_rtv() const
 {
-	if (this->current_fb != nullptr) {
+	if (auto fb = this->get_framebuffer()) {
 		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
-		const auto& color = static_cast<const texture_2d&>(*this->current_fb->color);
+		const auto& color = static_cast<const texture_2d&>(*fb->color);
 		return color.rtv_heap->GetCPUDescriptorHandleForHeapStart();
 	}
 	// the current back buffer
@@ -452,8 +452,9 @@ void context::bind_render_target()
 	// an offscreen frame buffer's color texture must be in the RENDER_TARGET
 	// state before it can be rendered to. The texture may be sampled (PSR) by
 	// a previous use, so record the transition here (once per frame per target).
-	if (this->current_fb != nullptr && this->current_fb->color != nullptr) {
-		auto& color = static_cast<texture_2d&>(*this->current_fb->color);
+	auto fb = this->get_framebuffer();
+	if (fb && fb->color != nullptr) {
+		auto& color = static_cast<texture_2d&>(*fb->color);
 		if (color.current_state != D3D12_RESOURCE_STATE_RENDER_TARGET) {
 			const auto barrier = transition_barrier(
 				color.resource,
@@ -470,12 +471,12 @@ void context::bind_render_target()
 	D3D12_CPU_DESCRIPTOR_HANDLE dsv_handle = {};
 	D3D12_CPU_DESCRIPTOR_HANDLE* dsv = nullptr;
 	if (this->depth_enabled) {
-		if (this->current_fb != nullptr && this->current_fb->depth != nullptr) {
+		if (fb && fb->depth != nullptr) {
 			// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
-			const auto& depth = static_cast<const texture_depth&>(*this->current_fb->depth);
+			const auto& depth = static_cast<const texture_depth&>(*fb->depth);
 			dsv_handle = depth.dsv_heap->GetCPUDescriptorHandleForHeapStart();
 			dsv = &dsv_handle;
-		} else if (this->current_fb == nullptr && this->screen_dsv_heap != nullptr) {
+		} else if (!fb && this->screen_dsv_heap != nullptr) {
 			dsv_handle = this->screen_dsv_heap->GetCPUDescriptorHandleForHeapStart();
 			dsv = &dsv_handle;
 		}
@@ -504,9 +505,8 @@ utki::shared_ref<ruis::render::frame_buffer> context::make_framebuffer( //
 
 void context::set_framebuffer_internal(ruis::render::frame_buffer* fb)
 {
-	auto* old = this->current_fb;
-	this->current_fb = fb;
-	if (old != nullptr && old != fb) {
+	auto old = this->get_framebuffer();
+	if (old != nullptr && old.get() != fb) {
 		// the old offscreen frame buffer was rendered into; make its color texture
 		// ready to sample again (a later re-bind will transition it back)
 		if (old->color != nullptr) {
@@ -539,11 +539,12 @@ void context::clear_framebuffer_depth()
 		return;
 	}
 	D3D12_CPU_DESCRIPTOR_HANDLE dsv_handle = {};
-	if (this->current_fb != nullptr && this->current_fb->depth != nullptr) {
+	auto fb = this->get_framebuffer();
+	if (fb != nullptr && fb->depth != nullptr) {
 		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
-		const auto& depth = static_cast<const texture_depth&>(*this->current_fb->depth);
+		const auto& depth = static_cast<const texture_depth&>(*fb->depth);
 		dsv_handle = depth.dsv_heap->GetCPUDescriptorHandleForHeapStart();
-	} else if (this->current_fb == nullptr && this->screen_dsv_heap != nullptr) {
+	} else if (fb == nullptr && this->screen_dsv_heap != nullptr) {
 		dsv_handle = this->screen_dsv_heap->GetCPUDescriptorHandleForHeapStart();
 	} else {
 		return; // no depth texture to clear
@@ -634,10 +635,12 @@ void context::enable_depth(bool enable)
 
 DXGI_FORMAT context::current_rtv_format() const
 {
-	if (this->current_fb != nullptr && this->current_fb->color != nullptr) {
-		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
-		const auto& tex = static_cast<const texture_2d&>(*this->current_fb->color);
-		return to_dxgi_format_8bit(tex.ri_format);
+	if (auto fb = this->get_framebuffer()) {
+		if (fb->color != nullptr) {
+			// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
+			const auto& tex = static_cast<const texture_2d&>(*fb->color);
+			return to_dxgi_format_8bit(tex.ri_format);
+		}
 	}
 	return DXGI_FORMAT_B8G8R8A8_UNORM;
 }

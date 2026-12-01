@@ -241,7 +241,6 @@ private:
 	mutable bool triangle_fan_supported_cache = false;
 
 	// ---- renderer state ----
-	ruis::render::frame_buffer* current_fb = nullptr; // the current framebuffer (nullptr = screen)
 	r4::rectangle<uint32_t> viewport{0, 0, 0, 0};
 	r4::rectangle<uint32_t> scissor{0, 0, 0, 0};
 	bool scissor_enabled = false;
