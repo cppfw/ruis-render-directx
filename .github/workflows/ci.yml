@@ -195,4 +195,5 @@ jobs:
       uses: myci-actions/export-env-var@main
       with: {name: PATH, value: "$PATH:$VCPKG_ROOT"}
     - name: prepare vcpkg port
+      shell: bash
       run: myci-vcpkg-prepare.sh --git-ref ${{ github.sha }}
