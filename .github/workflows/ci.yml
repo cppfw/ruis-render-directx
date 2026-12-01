@@ -126,7 +126,7 @@ jobs:
       # the vcpkg bundled with the windows runners is too old to handle the
       # published vcpkg registry, so bootstrap a fresh one from upstream
       # (windows vcpkg) for the deploy leg
-      if: ${{ matrix.arch == 'x64' && matrix.config == 'Release' && startsWith(github.ref, 'refs/tags/') }}
+      if: ${{ matrix.arch == 'x64' && matrix.config == 'Release' }}
       shell: powershell
       run: |
         git clone https://github.com/microsoft/vcpkg.git vcpkg-installation
@@ -134,7 +134,7 @@ jobs:
         echo "VCPKG_ROOT=$(Resolve-Path vcpkg-installation)" >> $env:GITHUB_ENV
         echo "PATH=$(Resolve-Path vcpkg-installation)" >> $env:GITHUB_ENV
     - name: deploy vcpkg port
-      if: ${{ matrix.arch == 'x64' && matrix.config == 'Release' && startsWith(github.ref, 'refs/tags/') }}
+      if: ${{ matrix.arch == 'x64' && matrix.config == 'Release' }}
       shell: powershell
       run: |
         myci-vcpkg-deploy.ps1 -Repo cppfw/vcpkg-repo -PortDir build/vcpkg/overlay/${{ env.PACKAGE_NAME }}
