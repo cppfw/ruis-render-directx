@@ -97,8 +97,7 @@ jobs:
       uses: actions/checkout@v4
       with:
         repository: cppfw/myci
-        # TEMPORARY: point at the fix-askpass-path branch until it is merged to myci main
-        ref: fix-askpass-path
+        ref: main
         path: myci
     - name: add myci to PATH
       uses: myci-actions/export-env-var-powershell@main
@@ -177,8 +176,7 @@ jobs:
       uses: actions/checkout@v4
       with:
         repository: cppfw/myci
-        # TEMPORARY: point at the fix-askpass-path branch until it is merged to myci main
-        ref: fix-askpass-path
+        ref: main
         path: myci
     - name: add myci to PATH
       uses: myci-actions/export-env-var@main
