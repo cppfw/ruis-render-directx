@@ -123,16 +123,9 @@ jobs:
         cd build/vcpkg/test
         ./${{ matrix.config }}/test.exe
     - name: deploy vcpkg port
-      # bootstrap a fresh upstream vcpkg (windows vcpkg) for the deploy leg,
-      # because the vcpkg bundled with the windows runners is too old to handle
-      # the published vcpkg registry
       if: ${{ matrix.arch == 'x64' && matrix.config == 'Release' }}
       shell: powershell
       run: |
-        git clone https://github.com/microsoft/vcpkg.git vcpkg-fresh
-        powershell.exe vcpkg-fresh/scripts/bootstrap.ps1
-        $env:VCPKG_ROOT = Resolve-Path vcpkg-fresh
-        $env:PATH = "$($env:VCPKG_ROOT);" + $env:PATH
         # disable autocrlf for the vcpkg-repo clone (the default on windows runners
         # would convert LF files to CRLF, which the vcpkg manifest checker rejects)
         git config --global core.autocrlf false
