@@ -1,14 +1,14 @@
 {
     "default-registry": {
       "kind": "git",
-      "baseline": "9b5cb8e554487f3edb5d50b80188883846f81e14",
+      "baseline": "ed403b337098c6dab8fbdf4dfdba9ec89612eb27",
       "repository": "https://github.com/microsoft/vcpkg"
     },
     "registries": [
       {
         "kind": "git",
         "repository": "https://github.com/cppfw/vcpkg-repo/",
-        "baseline": "9fda5016dcd22857de5dd20702428ac8d1652a99",
+        "baseline": "8bfce7f037fe110e0cb69aa09aa257847895a7ea",
         "reference": "main",
         "packages": [
           "myci",
