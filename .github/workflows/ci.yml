@@ -122,21 +122,17 @@ jobs:
       run: |
         cd build/vcpkg/test
         ./${{ matrix.config }}/test.exe
-    - name: install fresh upstream vcpkg for deploy
-      # the vcpkg bundled with the windows runners is too old to handle the
-      # published vcpkg registry, so bootstrap a fresh one from upstream
-      # (windows vcpkg) for the deploy leg
+    - name: deploy vcpkg port for deploy
+      # bootstrap a fresh upstream vcpkg (windows vcpkg) for the deploy leg,
+      # because the vcpkg bundled with the windows runners is too old to handle
+      # the published vcpkg registry
       if: ${{ matrix.arch == 'x64' && matrix.config == 'Release' }}
       shell: powershell
       run: |
-        git clone https://github.com/microsoft/vcpkg.git vcpkg-installation
-        powershell.exe vcpkg-installation/scripts/bootstrap.ps1
-        echo "VCPKG_ROOT=$(Resolve-Path vcpkg-installation)" >> $env:GITHUB_ENV
-        echo "PATH=$(Resolve-Path vcpkg-installation)" >> $env:GITHUB_ENV
-    - name: deploy vcpkg port
-      if: ${{ matrix.arch == 'x64' && matrix.config == 'Release' }}
-      shell: powershell
-      run: |
+        git clone https://github.com/microsoft/vcpkg.git vcpkg-fresh
+        powershell.exe vcpkg-fresh/scripts/bootstrap.ps1
+        $env:VCPKG_ROOT = Resolve-Path vcpkg-fresh
+        $env:PATH = "$($env:VCPKG_ROOT);" + $env:PATH
         myci-vcpkg-deploy.ps1 -Repo cppfw/vcpkg-repo -PortDir build/vcpkg/overlay/${{ env.PACKAGE_NAME }}
     - name: upload vcpkg logs to artifacts
       if: always() # even if previous steps fail, this one needs to be run
@@ -186,11 +182,11 @@ jobs:
       # bootstrap the windows vcpkg (not the msys2 one): the bundled/bootstrapped
       # msys bootstrap is not needed here and the windows bootstrap is the reliable path
       run: |
-        git clone https://github.com/microsoft/vcpkg.git vcpkg-installation
-        powershell.exe vcpkg-installation/scripts/bootstrap.ps1
+        git clone https://github.com/microsoft/vcpkg.git vcpkg-fresh
+        powershell.exe vcpkg-fresh/scripts/bootstrap.ps1
     - name: set VCPKG_ROOT
       uses: myci-actions/export-env-var@main
-      with: {name: VCPKG_ROOT, value: "$(pwd)/vcpkg-installation"}
+      with: {name: VCPKG_ROOT, value: "$(pwd)/vcpkg-fresh"}
     - name: add VCPKG_ROOT to PATH
       uses: myci-actions/export-env-var@main
       with: {name: PATH, value: "$PATH:$VCPKG_ROOT"}
