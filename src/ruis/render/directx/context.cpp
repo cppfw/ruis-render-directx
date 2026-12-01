@@ -25,6 +25,7 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <cstring>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include <utki/windows.hpp>
 
@@ -59,10 +60,16 @@ context::context(
 			// maps the framework's normalized viewport coordinates (x right, y down,
 			// zero at the top-left, right/bottom edges at (1, 1)) to the DirectX NDC.
 			//
-			// In the DirectX NDC -1 -1 corresponds to the top-left corner, 1 1 to the
-			// bottom-right corner, and z points away from the viewer (same orientation
-			// as the framework, so no axis flip is needed).
-			m.set_identity().translate(-1, -1).scale(2, 2);
+			// DirectX identity matrix:
+			//   viewport edges: left = -1, right = 1, top = 1, bottom = -1
+			//   z-axis away from the viewer
+			m.set_identity()
+				// x-axis right, y-axis down, z-axis away
+				.scale(1, -1, 1)
+				// viewport edges: left = 0, top = 0
+				.translate(-1, -1)
+				// viewport edges: right = 1, bottom = 1
+				.scale(2, 2);
 			return parameters{m};
 		}()
 	),
@@ -182,7 +189,7 @@ void context::create_swapchain()
 		IDXGISwapChain1* sc = nullptr;
 		check_hresult(
 			dxgi_factory->CreateSwapChainForHwnd(
-				reinterpret_cast<IUnknown*>(this->device),
+				reinterpret_cast<IUnknown*>(this->queue),
 				this->surface_ref.get().get_hwnd(),
 				&desc,
 				nullptr,
@@ -348,7 +355,7 @@ void context::wait_for_gpu()
 	}
 	// wait for the frame that rendered to the back buffer we are about to reuse
 	const auto i = int(this->frame_index);
-	if (this->frame_pending[i]) {
+	if (i >= 0 && i < int(this->back_buffer_count) && this->frame_pending[i]) {
 		const auto res = WaitForSingleObject(this->frame_fence_events[i], 10000); // 10s timeout
 		if (res != WAIT_OBJECT_0) {
 			throw std::runtime_error("directx context wait_for_gpu: the frame fence did not complete in time");
@@ -367,16 +374,21 @@ void context::ensure_frame_began()
 	this->ensure_swapchain_valid();
 
 	if (this->swapchain != nullptr) {
-		// wait for the GPU to finish with the back buffer we are about to overwrite,
-		// then advance to the next back buffer
+		// the swapchain tells us which back buffer we are about to render to
+		this->frame_index = this->swapchain->GetCurrentBackBufferIndex();
+		// wait for the GPU to finish with the back buffer we are about to overwrite
 		this->wait_for_gpu();
-		this->frame_index = (this->frame_index + 1) % this->back_buffer_count;
 	}
 
 	// reset the command allocator and the command list (the GPU has finished with
-	// the work recorded in them)
-	check_hresult(this->command_allocator->Reset(), "command allocator Reset");
-	check_hresult(this->command_list->Reset(this->command_allocator, nullptr), "command list Reset");
+	// the work recorded in them); a freshly created pair is already in the reset
+	// state and some runtimes reject Reset() on it until the first work has
+	// completed
+	if (!this->frame_first_begin) {
+		check_hresult(this->command_allocator->Reset(), "command allocator Reset");
+		check_hresult(this->command_list->Reset(this->command_allocator, nullptr), "command list Reset");
+	}
+	this->frame_first_begin = false;
 
 	this->frame_begun = true;
 }
@@ -393,7 +405,7 @@ void context::present_frame()
 
 	// signal the fence for this back buffer (waited on before it is reused)
 	const auto value = this->frame_fence->GetCompletedValue() + 1;
-	this->frame_fence->Signal(value);
+	check_hresult(this->queue->Signal(this->frame_fence, value), "queue Signal (frame fence)");
 	const auto i = int(this->frame_index);
 	check_hresult(
 		this->frame_fence->SetEventOnCompletion(value, this->frame_fence_events[i]),
@@ -422,9 +434,9 @@ void context::swap_frame_buffers()
 
 D3D12_CPU_DESCRIPTOR_HANDLE context::get_color_rtv() const
 {
-	if (this->current_fb != nullptr) {
+	if (auto fb = this->get_framebuffer()) {
 		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
-		const auto& color = static_cast<const texture_2d&>(*this->current_fb->color);
+		const auto& color = static_cast<const texture_2d&>(*fb->color);
 		return color.rtv_heap->GetCPUDescriptorHandleForHeapStart();
 	}
 	// the current back buffer
@@ -437,18 +449,36 @@ D3D12_CPU_DESCRIPTOR_HANDLE context::get_color_rtv() const
 
 void context::bind_render_target()
 {
+	// an offscreen frame buffer's color texture must be in the RENDER_TARGET
+	// state before it can be rendered to. The texture may be sampled (PSR) by
+	// a previous use, so record the transition here (once per frame per target).
+	auto fb = this->get_framebuffer();
+	if (fb && fb->color != nullptr) {
+		auto& color = static_cast<texture_2d&>(*fb->color);
+		if (color.current_state != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+			const auto barrier = transition_barrier(
+				color.resource,
+				color.current_state,
+				D3D12_RESOURCE_STATE_RENDER_TARGET
+			);
+			this->command_list->ResourceBarrier(1, &barrier);
+			color.current_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+		}
+	}
+
 	const auto rtv = this->get_color_rtv();
 
+	D3D12_CPU_DESCRIPTOR_HANDLE dsv_handle = {};
 	D3D12_CPU_DESCRIPTOR_HANDLE* dsv = nullptr;
 	if (this->depth_enabled) {
-		if (this->current_fb != nullptr && this->current_fb->depth != nullptr) {
+		if (fb && fb->depth != nullptr) {
 			// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
-			const auto& depth = static_cast<const texture_depth&>(*this->current_fb->depth);
-			auto dsv_handle = depth.dsv_heap->GetCPUDescriptorHandleForHeapStart();
+			const auto& depth = static_cast<const texture_depth&>(*fb->depth);
+			dsv_handle = depth.dsv_heap->GetCPUDescriptorHandleForHeapStart();
 			dsv = &dsv_handle;
-		} else if (this->current_fb == nullptr && this->screen_dsv_heap != nullptr) {
-			auto dsv_handle2 = this->screen_dsv_heap->GetCPUDescriptorHandleForHeapStart();
-			dsv = &dsv_handle2;
+		} else if (!fb && this->screen_dsv_heap != nullptr) {
+			dsv_handle = this->screen_dsv_heap->GetCPUDescriptorHandleForHeapStart();
+			dsv = &dsv_handle;
 		}
 		// if there is no depth texture available (e.g. a frame buffer without depth),
 		// no depth is bound
@@ -475,7 +505,23 @@ utki::shared_ref<ruis::render::frame_buffer> context::make_framebuffer( //
 
 void context::set_framebuffer_internal(ruis::render::frame_buffer* fb)
 {
-	this->current_fb = fb;
+	auto old = this->get_framebuffer();
+	if (old != nullptr && old.get() != fb) {
+		// the old offscreen frame buffer was rendered into; make its color texture
+		// ready to sample again (a later re-bind will transition it back)
+		if (old->color != nullptr) {
+			auto& color = static_cast<texture_2d&>(*old->color);
+			if (color.current_state == D3D12_RESOURCE_STATE_RENDER_TARGET) {
+				const auto barrier = transition_barrier(
+					color.resource,
+					D3D12_RESOURCE_STATE_RENDER_TARGET,
+					D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+				);
+				this->command_list->ResourceBarrier(1, &barrier);
+				color.current_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+			}
+		}
+	}
 }
 
 void context::clear_framebuffer_color()
@@ -492,20 +538,18 @@ void context::clear_framebuffer_depth()
 	if (!this->depth_enabled) {
 		return;
 	}
-	D3D12_CPU_DESCRIPTOR_HANDLE* dsv = nullptr;
-	if (this->current_fb != nullptr && this->current_fb->depth != nullptr) {
+	D3D12_CPU_DESCRIPTOR_HANDLE dsv_handle = {};
+	auto fb = this->get_framebuffer();
+	if (fb != nullptr && fb->depth != nullptr) {
 		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
-		const auto& depth = static_cast<const texture_depth&>(*this->current_fb->depth);
-		auto dsv_handle = depth.dsv_heap->GetCPUDescriptorHandleForHeapStart();
-		dsv = &dsv_handle;
-	} else if (this->current_fb == nullptr && this->screen_dsv_heap != nullptr) {
-		auto dsv_handle2 = this->screen_dsv_heap->GetCPUDescriptorHandleForHeapStart();
-		dsv = &dsv_handle2;
-	}
-	if (dsv == nullptr) {
+		const auto& depth = static_cast<const texture_depth&>(*fb->depth);
+		dsv_handle = depth.dsv_heap->GetCPUDescriptorHandleForHeapStart();
+	} else if (fb == nullptr && this->screen_dsv_heap != nullptr) {
+		dsv_handle = this->screen_dsv_heap->GetCPUDescriptorHandleForHeapStart();
+	} else {
 		return; // no depth texture to clear
 	}
-	this->command_list->ClearDepthStencilView(*dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
+	this->command_list->ClearDepthStencilView(dsv_handle, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
 }
 
 void context::clear_framebuffer_stencil()
@@ -515,16 +559,20 @@ void context::clear_framebuffer_stencil()
 
 r4::vector2<uint32_t> context::to_window_coords(const ruis::vec2& point) const
 {
-	// NDC -> window space using the swapchain (physical) dimensions
-	const auto dims = this->window_dims.to<ruis::real>();
-	// clamp the result to the window bounds (same as the GL variant): without the
-	// clamp a point outside the window would produce a negative value which, when
+	// NDC -> window space. The window coordinate system is top-left origin
+	// (x right, y down): framework top-left (NDC y = +1) maps to (0, 0),
+	// so y is flipped. The rect is computed in the viewport's coordinate frame.
+	const auto& vp = this->viewport;
+	const auto dims = vp.d.to<ruis::real>();
+	// clamp the result to the viewport bounds (same as the GL variant): without the
+	// clamp a point outside the viewport would produce a negative value which, when
 	// cast to uint32_t, wraps around to a huge number and corrupts the scissor
 	// rectangle (the widget's contents would disappear instead of being clipped)
-	auto res = (point + ruis::vec2(1, 1)) * ndc_to_unit_scale;
+	auto res = ruis::vec2(point.x() + 1, 1 - point.y()) * ndc_to_unit_scale;
 	res.comp_multiply(dims);
 	res = min(dims, max(res, ruis::vec2(0, 0)));
-	return round(res).to<uint32_t>();
+	res = round(res) + vp.p.to<ruis::real>();
+	return res.to<uint32_t>();
 }
 
 bool context::is_scissor_enabled() const noexcept
@@ -585,6 +633,18 @@ void context::enable_depth(bool enable)
 	this->depth_enabled = enable;
 }
 
+DXGI_FORMAT context::current_rtv_format() const
+{
+	if (auto fb = this->get_framebuffer()) {
+		if (fb->color != nullptr) {
+			// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
+			const auto& tex = static_cast<const texture_2d&>(*fb->color);
+			return to_dxgi_format_8bit(tex.ri_format);
+		}
+	}
+	return DXGI_FORMAT_B8G8R8A8_UNORM;
+}
+
 uint32_t context::get_blend_key() const
 {
 	// pack the blend state into a key for the pipeline cache:
@@ -602,27 +662,8 @@ uint32_t context::get_blend_key() const
 
 ID3DBlob* context::compile_shader(const char* hlsl, const char* entry_point, const char* profile)
 {
-	ID3DBlob* blob = nullptr;
-	ID3DBlob* err_blob = nullptr;
-	check_hresult(
-		D3DCompile(
-			hlsl,
-			strlen(hlsl),
-			"ruis-render-directx.hlsl",
-			nullptr,
-			nullptr,
-			entry_point,
-			profile,
-			0,
-			0,
-			&blob,
-			&err_blob
-		),
-		"D3DCompile"
-	);
-	if (err_blob != nullptr) {
-		err_blob->Release();
-	}
+	// the shared helper throws with the compiler's error message on failure
+	auto* blob = compile_hlsl_blob(hlsl, entry_point, profile);
 	this->shader_blobs.emplace_back(blob);
 	return blob;
 }
@@ -634,13 +675,15 @@ ID3D12PipelineState* context::build_pipeline(
 	const char* fragment_hlsl
 )
 {
-	// compile the shaders to DXIL (the blobs are kept alive in shader_blobs)
-	auto* vs_blob = this->compile_shader(vertex_hlsl, "main", "vs_6_0");
-	auto* fs_blob = this->compile_shader(fragment_hlsl, "main", "ps_6_0");
+	// compile the shaders to DXIL (the blobs are kept alive in shader_blobs).
+	// vs_5_1/ps_5_1 is chosen because not all drivers support vs_6_0/ps_6_0.
+	auto* vs_blob = this->compile_shader(vertex_hlsl, "main", "vs_5_1");
+	auto* fs_blob = this->compile_shader(fragment_hlsl, "main", "ps_5_1");
 
 	// ---- the vertex input layout ----
-	// all vertices are stored as float4 (4 floats) in the vertex buffer; the a1
-	// attribute (if present) is the tail of the float4 (its format is shader-specific)
+	// each buffer of the vertex array holds float4 (4 floats) vertices with the
+	// same stride; the a1 attribute (if present) reads the first few floats of the
+	// second buffer (its format is shader-specific)
 	const auto a1 = shader_kind(key.shader_kind);
 	auto input_layout_elements = std::vector<D3D12_INPUT_ELEMENT_DESC>{
 		{.SemanticName = "POSITION",
@@ -653,11 +696,11 @@ ID3D12PipelineState* context::build_pipeline(
 	if (has_a1) {
 		input_layout_elements.push_back(
 			D3D12_INPUT_ELEMENT_DESC{
-				.SemanticName = "TEXCOORD",
+				.SemanticName = a1_semantic(a1),
 				.SemanticIndex = 0,
 				.Format = a1_format(a1),
 				.InputSlot = 1,
-				.AlignedByteOffset = UINT(vertex_stride_bytes),
+				.AlignedByteOffset = 0,
 				.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA
 			}
 		);
@@ -696,17 +739,24 @@ ID3D12PipelineState* context::build_pipeline(
 	depth_stencil.FrontFace.StencilPassOp = D3D12_STENCIL_OP_KEEP;
 	depth_stencil.BackFace.StencilPassOp = D3D12_STENCIL_OP_KEEP;
 
+	// ---- the pipeline ----
+	// Culling / winding: same settings as the Vulkan and OpenGL renderers
+	// (cull the back face, front face counter-clockwise). For triangle-strip
+	// primitives the rasterizer automatically adjusts the winding of the
+	// second and fourth (and so on) triangles so that all triangles in the
+	// strip have the same facing orientation; the quad indices in ruis do
+	// not need to be consistent-oriented (see renderer.hpp).
 	const auto pipeline_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC{
 		.pRootSignature = this->root_signature,
-		.VS = D3D12_SHADER_BYTECODE{vs_blob->GetBufferPointer(), vs_blob->GetBufferSize()},
-		.PS = D3D12_SHADER_BYTECODE{fs_blob->GetBufferPointer(), fs_blob->GetBufferSize()},
+		.VS = D3D12_SHADER_BYTECODE{vs_blob->GetBufferPointer(), UINT(vs_blob->GetBufferSize())},
+		.PS = D3D12_SHADER_BYTECODE{fs_blob->GetBufferPointer(), UINT(fs_blob->GetBufferSize())},
 		.BlendState = blend,
 		.SampleMask = 0xFFFFFFFF,
 		.RasterizerState =
 			D3D12_RASTERIZER_DESC{
 									.FillMode = D3D12_FILL_MODE_SOLID,
-									.CullMode = D3D12_CULL_MODE_NONE,
-									.FrontCounterClockwise = FALSE,
+									.CullMode = D3D12_CULL_MODE_BACK,
+									.FrontCounterClockwise = TRUE,
 									.DepthBias = 0,
 									.DepthBiasClamp = 0.0f,
 									.SlopeScaledDepthBias = 0.0f,
@@ -721,18 +771,48 @@ ID3D12PipelineState* context::build_pipeline(
 		.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
 		.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
 		.NumRenderTargets = 1,
-		.RTVFormats = {DXGI_FORMAT_UNKNOWN}, // the actual format depends on the render target
-		.DSVFormat = DXGI_FORMAT_UNKNOWN, // the actual format depends on the depth texture
+		.RTVFormats = {static_cast<DXGI_FORMAT>(key.rtv_format)},
+		.DSVFormat = use_depth ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_UNKNOWN,
 		.SampleDesc = {.Count = 1, .Quality = 0},
 		.NodeMask = 0
 	};
 
 	ID3D12PipelineState* pso = nullptr;
-	check_hresult(
-		this->device->CreateGraphicsPipelineState(&pipeline_desc, IID_PPV_ARGS(&pso)),
-		"CreateGraphicsPipelineState"
-	);
+	const auto hr = this->device->CreateGraphicsPipelineState(&pipeline_desc, IID_PPV_ARGS(&pso));
+	check_hresult(hr, "CreateGraphicsPipelineState");
 	return pso;
+}
+
+// NOTE: D3D12 did not support triangle fans for a long time, but the later
+// DirectX versions re-introduced it. So the support cannot be assumed from the
+// headers or the SDK version: it must be checked on the device at runtime via
+// CheckFeatureSupport (D3D12_FEATURE_DATA_D3D12_OPTIONS15 / TriangleFanSupported).
+bool context::triangle_fan_supported() const
+{
+	if (!this->triangle_fan_supported_checked) {
+		// D3D12_FEATURE_D3D12_OPTIONS15 and D3D12_FEATURE_DATA_D3D12_OPTIONS15 are
+		// enum/struct declarations, not macros, so they cannot be detected with
+		// #if defined(); instead, call the check unconditionally and treat any
+		// failure as "unsupported" (the check is conservative).
+		D3D12_FEATURE_DATA_D3D12_OPTIONS15 options{};
+		const auto hr = this->device->CheckFeatureSupport(
+			D3D12_FEATURE_D3D12_OPTIONS15,
+			&options,
+			sizeof(options)
+		);
+		this->triangle_fan_supported_cache = SUCCEEDED(hr) && options.TriangleFanSupported != FALSE;
+		this->triangle_fan_supported_checked = true;
+	}
+	return this->triangle_fan_supported_cache;
+}
+
+// runtime gate for the triangle fan mode: if the device reports that triangle fan is
+// not supported, throw instead of failing silently deeper in the render pipeline
+void context::check_topology_supported(ruis::render::vertex_array::mode m) const
+{
+	if (m == ruis::render::vertex_array::mode::triangle_fan && !this->triangle_fan_supported()) {
+		throw std::runtime_error("Unsupported: triangle_fan primitive topology");
+	}
 }
 
 ID3D12PipelineState* context::get_or_create_pipeline(
@@ -748,7 +828,8 @@ ID3D12PipelineState* context::get_or_create_pipeline(
 		.blend_key = this->get_blend_key(),
 		.depth_enabled = uint32_t(this->depth_enabled ? 1 : 0),
 		.textured = uint32_t(textured ? 1 : 0),
-		.topology = uint32_t(topology)
+		.topology = uint32_t(topology),
+		.rtv_format = uint32_t(this->current_rtv_format())
 	};
 
 	const auto it = this->pipelines.find(key);
@@ -771,35 +852,44 @@ void context::draw_indexed(
 	const draw_uniforms& uniforms
 )
 {
+	// the render target (bind unconditionally so the command list's output merger
+	// always reflects the current framebuffer — a previous cache render pass may have
+	// bound the cache framebuffer's RTV, which must be re-pointed at the screen here)
+	this->bind_render_target();
+
 	// the pipeline
 	this->command_list->SetGraphicsRootSignature(this->root_signature);
 	this->command_list->SetPipelineState(pso);
 	this->command_list->IASetPrimitiveTopology(to_topology(va.rendering_mode));
 
-	// the vertex buffer (the first buffer of the vertex array; the vertex data of
-	// all buffers is expected to have the same float4 layout)
+	// the vertex buffers (one per slot; all buffers have the same float4 layout)
 	{
 		utki::assert(!va.buffers.empty(), SL);
-		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
-		const auto& vb = static_cast<const vertex_buffer&>(va.buffers.front().get());
-		const auto vbv = D3D12_VERTEX_BUFFER_VIEW{
-			.BufferLocation = vb.gpu_va,
-			.SizeInBytes = UINT(vb.byte_size),
-			.StrideInBytes = UINT(vertex_stride_bytes)
-		};
-		this->command_list->IASetVertexBuffers(0, 1, &vbv);
+		std::vector<D3D12_VERTEX_BUFFER_VIEW> views(va.buffers.size());
+		for (size_t i = 0; i < va.buffers.size(); ++i) {
+			// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
+			const auto& vb = static_cast<const vertex_buffer&>(va.buffers[i].get());
+			views[i] = D3D12_VERTEX_BUFFER_VIEW{
+				.BufferLocation = vb.gpu_va,
+				.SizeInBytes = UINT(vb.byte_size),
+				.StrideInBytes = UINT(vertex_stride_bytes)
+			};
+		}
+		this->command_list->IASetVertexBuffers(0, UINT(views.size()), views.data());
 	}
 
-	// the index buffer
+	// the index buffer (an empty index buffer has no GPU resource)
 	{
 		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
 		const auto& ib = static_cast<const index_buffer&>(va.indices.get());
-		const auto ibv = D3D12_INDEX_BUFFER_VIEW{
-			.BufferLocation = ib.gpu_va,
-			.SizeInBytes = UINT(UINT64(ib.index_count) * (ib.index_format == DXGI_FORMAT_R16_UINT ? 2 : 4)),
-			.Format = ib.index_format
-		};
-		this->command_list->IASetIndexBuffer(&ibv);
+		if (ib.index_count > 0) {
+			const auto ibv = D3D12_INDEX_BUFFER_VIEW{
+				.BufferLocation = ib.gpu_va,
+				.SizeInBytes = UINT(UINT64(ib.index_count) * (ib.index_format == DXGI_FORMAT_R16_UINT ? 2 : 4)),
+				.Format = ib.index_format
+			};
+			this->command_list->IASetIndexBuffer(&ibv);
+		}
 	}
 
 	// the per-draw uniforms (root 32-bit constants)
@@ -834,20 +924,23 @@ void context::draw_indexed(
 		};
 		this->command_list->RSSetScissorRects(1, &scissor_desc);
 	} else {
+		const auto vp = this->viewport;
 		const auto scissor_desc = D3D12_RECT{
-			.left = 0,
-			.top = 0,
-			.right = LONG(this->window_dims.x()),
-			.bottom = LONG(this->window_dims.y())
+			.left = LONG(vp.p.x()),
+			.top = LONG(vp.p.y()),
+			.right = LONG(vp.p.x() + vp.d.x()),
+			.bottom = LONG(vp.p.y() + vp.d.y())
 		};
 		this->command_list->RSSetScissorRects(1, &scissor_desc);
 	}
 
-	// the draw call
+	// the draw call (skipped for an empty index buffer)
 	{
 		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
 		const auto& ib = static_cast<const index_buffer&>(va.indices.get());
-		this->command_list->DrawIndexedInstanced(ib.index_count, 1, 0, 0, 0);
+		if (ib.index_count > 0) {
+			this->command_list->DrawIndexedInstanced(ib.index_count, 1, 0, 0, 0);
+		}
 	}
 }
 
@@ -862,77 +955,69 @@ rasterimage::image_variant context::readback_framebuffer_color(const ruis::rende
 	this->ensure_frame_began();
 
 	// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the renderer owns the object; the base-class reference comes from the ruis API")
-	const auto& color = static_cast<const texture_2d&>(*fb.color);
+	auto& color = static_cast<texture_2d&>(*fb.color);
 
 	const auto w = uint32_t(fb.dims().x());
 	const auto h = uint32_t(fb.dims().y());
 	// the D3D12 texture row pitch must be 256-byte aligned
 	const auto row_pitch = (UINT64(w) * 4 + 255) & ~(UINT64)255;
 
-	// the readback buffer (GPU-visible heap)
-	ID3D12Resource* gpu_readback = nullptr;
+	// a single readback-heap buffer (GPU-accessible and CPU-readable); the texture
+	// is copied into it directly, and the pixels are then read back from it.
+	// (a DEFAULT-heap buffer would not be CPU-readable, which is why a readback heap
+	// is used)
+	ID3D12Resource* readback = nullptr;
 	{
 		const auto desc = make_buffer_desc(row_pitch * h, D3D12_RESOURCE_FLAG_NONE);
 		check_hresult(
 			this->device->CreateCommittedResource(
-				&default_heap_properties(),
+				&readback_heap_properties(),
 				D3D12_HEAP_FLAG_NONE,
 				&desc,
 				D3D12_RESOURCE_STATE_COPY_DEST,
 				nullptr,
-				IID_PPV_ARGS(&gpu_readback)
+				IID_PPV_ARGS(&readback)
 			),
 			"CreateCommittedResource (readback)"
 		);
 	}
 
-	// the CPU-visible readback buffer
-	ID3D12Resource* cpu_readback = nullptr;
+	// record the readback command
 	{
-		const auto desc = make_buffer_desc(row_pitch * h, D3D12_RESOURCE_FLAG_NONE);
-		check_hresult(
-			this->device->CreateCommittedResource(
-				&upload_heap_properties(),
-				D3D12_HEAP_FLAG_NONE,
-				&desc,
-				D3D12_RESOURCE_STATE_COPY_DEST,
-				nullptr,
-				IID_PPV_ARGS(&cpu_readback)
-			),
-			"CreateCommittedResource (cpu readback)"
-		);
-	}
-
-	// record the readback commands
-	{
-		{
-			// the new SDK has no CopyTextureToBuffer(); use CopyTextureRegion with a
-			// buffer destination (row pitch and size come from the allocation above)
-			// the destination is a buffer, described as a placed footprint with the
-			// pitch the buffer was allocated with
-			const auto dst = D3D12_TEXTURE_COPY_LOCATION{
-				.pResource = gpu_readback,
-				.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-				.PlacedFootprint = {
-									.Offset = 0,
-									.Footprint = {
-						.Format = DXGI_FORMAT_R8G8B8A8_UNORM,
-						.Width = UINT(w),
-						.Height = UINT(h),
-						.Depth = 1,
-						.RowPitch = UINT(row_pitch)
-					}
+		// the new SDK has no CopyTextureToBuffer(); use CopyTextureRegion with a
+		// buffer destination (row pitch and size come from the allocation above)
+		// the destination is a buffer, described as a placed footprint with the
+		// pitch the buffer was allocated with
+		const auto dst = D3D12_TEXTURE_COPY_LOCATION{
+			.pResource = readback,
+			.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+			.PlacedFootprint = {
+				.Offset = 0,
+				.Footprint = {
+					.Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+					.Width = UINT(w),
+					.Height = UINT(h),
+					.Depth = 1,
+					.RowPitch = UINT(SIZE_T(row_pitch))
 				}
-			};
-			const auto src = D3D12_TEXTURE_COPY_LOCATION{
-				.pResource = color.resource,
-				.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-				.SubresourceIndex = 0
-			};
-			const auto box = D3D12_BOX{0, 0, 0, UINT(w), UINT(h), 1};
-			this->command_list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+			}
+		};
+		const auto src = D3D12_TEXTURE_COPY_LOCATION{
+			.pResource = color.resource,
+			.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+			.SubresourceIndex = 0
+		};
+		const auto box = D3D12_BOX{0, 0, 0, UINT(w), UINT(h), 1};
+		const auto barrier = transition_barrier(
+			color.resource,
+			color.current_state,
+			D3D12_RESOURCE_STATE_COPY_SOURCE
+		);
+		if (color.current_state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+			this->command_list->ResourceBarrier(1, &barrier);
+			color.current_state = D3D12_RESOURCE_STATE_COPY_SOURCE;
 		}
-		this->command_list->CopyBufferRegion(cpu_readback, 0, gpu_readback, 0, row_pitch * h);
+		this->command_list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
 	}
 
 	// submit the frame and wait for the GPU to finish
@@ -941,24 +1026,23 @@ rasterimage::image_variant context::readback_framebuffer_color(const ruis::rende
 	this->wait_for_gpu();
 
 	// read the data back (the row pitch is the one the buffer was allocated with)
-	std::vector<uint8_t> pixels(row_pitch * h);
+	std::vector<uint8_t> pixels(SIZE_T(row_pitch * h));
 	{
 		const auto pitch = row_pitch;
 		D3D12_RANGE read_range{0, SIZE_T(pitch * h)};
 		void* mapped = nullptr;
-		check_hresult(cpu_readback->Map(0, &read_range, &mapped), "Map (cpu readback)");
+		check_hresult(readback->Map(0, &read_range, &mapped), "Map (cpu readback)");
 		auto* dst = pixels.data();
 		auto* src = static_cast<const uint8_t*>(mapped);
-		for (UINT y = 0; y < h; ++y) {
-			std::memcpy(dst, src, row_pitch);
-			dst += row_pitch;
-			src += pitch;
+		for (size_t y = 0; y < SIZE_T(h); ++y) {
+			std::memcpy(dst, src, SIZE_T(row_pitch));
+			dst += SIZE_T(row_pitch);
+			src += SIZE_T(pitch);
 		}
-		cpu_readback->Unmap(0, nullptr);
+		readback->Unmap(0, nullptr);
 	}
 
-	gpu_readback->Release();
-	cpu_readback->Release();
+	readback->Release();
 
 	// the pixels are in RGBA8 format, stored top-to-bottom (row 0 = top), which is
 	// already the conventional top-down order, so no flip is needed

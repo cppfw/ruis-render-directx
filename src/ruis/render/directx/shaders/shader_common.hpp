@@ -25,6 +25,7 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <r4/vector.hpp>
 #include <ruis/render/vertex_array.hpp>
 
+#include "../directx.hpp"
 #include "../sdk_prelude.hpp"
 
 namespace ruis::render::directx {
@@ -65,6 +66,18 @@ constexpr DXGI_FORMAT a1_format(shader_kind k)
 	}
 }
 
+// the semantic name of the a1 attribute (used in the vertex input layout)
+constexpr const char* a1_semantic(shader_kind k)
+{
+	switch (k) {
+		case shader_kind::pos_clr:
+			return "COLOR";
+		default:
+			// the textured shaders and the luminance shader declare it as TEXCOORD
+			return "TEXCOORD";
+	}
+}
+
 // map the VAO's rendering mode to a DirectX primitive topology
 inline D3D12_PRIMITIVE_TOPOLOGY to_topology(ruis::render::vertex_array::mode m)
 {
@@ -72,7 +85,9 @@ inline D3D12_PRIMITIVE_TOPOLOGY to_topology(ruis::render::vertex_array::mode m)
 		case ruis::render::vertex_array::mode::triangles:
 			return D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 		case ruis::render::vertex_array::mode::triangle_fan:
-			return D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN;
+			// the device must still support the topology (checked at draw time;
+			// see context::check_topology_supported())
+			return d3d12_topology_triangle_fan;
 		case ruis::render::vertex_array::mode::line_loop:
 			return D3D_PRIMITIVE_TOPOLOGY_LINELIST; // D3D12 has no line loop; use a line list
 		case ruis::render::vertex_array::mode::triangle_strip:

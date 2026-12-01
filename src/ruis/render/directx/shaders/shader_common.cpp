@@ -58,6 +58,10 @@ void directx_shader_render(
 		}
 	}
 
+	// NOTE: triangle fan was unsupported by earlier D3D12, but later DirectX versions
+	// re-introduced it. Do not assume support: check the device and throw if unsupported.
+	ctx.check_topology_supported(va.rendering_mode);
+
 	// the per-draw uniforms (root constants)
 	draw_uniforms u{};
 	write_draw_uniforms(&u, m, color);

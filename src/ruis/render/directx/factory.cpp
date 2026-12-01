@@ -77,15 +77,15 @@ factory::factory(const utki::shared_ref<const surface>& surface) : //
 
 		const auto static_sampler = D3D12_STATIC_SAMPLER_DESC{
 			.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-			.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-			.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-			.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+			.AddressU = D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+			.AddressV = D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+			.AddressW = D3D12_TEXTURE_ADDRESS_MODE_BORDER,
 			.MipLODBias = 0.0f,
-			.MaxAnisotropy = 1,
+			.MaxAnisotropy = 0,
 			.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER,
 			.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
 			.MinLOD = 0.0f,
-			.MaxLOD = 0.0f,
+			.MaxLOD = D3D12_FLOAT32_MAX,
 			.ShaderRegister = 0,
 			.RegisterSpace = 0,
 			.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL
@@ -101,13 +101,17 @@ factory::factory(const utki::shared_ref<const surface>& surface) : //
 
 		ID3DBlob* blob = nullptr;
 		ID3DBlob* error_blob = nullptr;
-		check_hresult(
-			D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_1, &blob, &error_blob),
-			"D3D12SerializeRootSignature"
-		);
+		const auto hr = D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, &error_blob);
+		std::string err_text;
 		if (error_blob != nullptr) {
+			const auto ptr = reinterpret_cast<const char*>(error_blob->GetBufferPointer());
+			err_text = (ptr != nullptr) ? std::string(ptr) : std::string();
 			error_blob->Release();
 		}
+		check_hresult(
+			FAILED(hr) ? hr : S_OK,
+			FAILED(hr) && !err_text.empty() ? err_text.c_str() : "D3D12SerializeRootSignature"
+		);
 		check_hresult(
 			this->device->CreateRootSignature(
 				0,
@@ -178,8 +182,13 @@ void factory::one_shot(std::function<void(ID3D12GraphicsCommandList*)> cmd) cons
 		}
 	}
 
-	check_hresult(this->upload_allocator->Reset(), "upload allocator Reset");
-	check_hresult(this->upload_command_list->Reset(this->upload_allocator, nullptr), "upload command list Reset");
+	// a freshly created allocator and command list are already in the reset state;
+	// some runtimes reject Reset() on them until the first work has completed
+	if (!this->upload_first_shot) {
+		check_hresult(this->upload_allocator->Reset(), "upload allocator Reset");
+		check_hresult(this->upload_command_list->Reset(this->upload_allocator, nullptr), "upload command list Reset");
+	}
+	this->upload_first_shot = false;
 
 	cmd(this->upload_command_list);
 
@@ -188,7 +197,7 @@ void factory::one_shot(std::function<void(ID3D12GraphicsCommandList*)> cmd) cons
 	const auto lists = std::array<ID3D12CommandList*, 1>{{this->upload_command_list}};
 	this->queue->ExecuteCommandLists(1, lists.data());
 
-	this->upload_fence->Signal(++this->upload_fence_value);
+	check_hresult(this->queue->Signal(this->upload_fence, ++this->upload_fence_value), "queue Signal (upload fence)");
 	check_hresult(
 		this->upload_fence->SetEventOnCompletion(this->upload_fence_value, this->upload_fence_event),
 		"fence SetEvent"
@@ -405,7 +414,7 @@ void factory::upload_texture(texture_2d* t) const
 				&upload_heap_properties(),
 				D3D12_HEAP_FLAG_NONE,
 				&desc,
-				D3D12_RESOURCE_STATE_COMMON,
+				D3D12_RESOURCE_STATE_GENERIC_READ,
 				nullptr,
 				IID_PPV_ARGS(&upload)
 			),
@@ -424,8 +433,8 @@ void factory::upload_texture(texture_2d* t) const
 		check_hresult(upload->Map(0, nullptr, &mapped), "Map (upload buffer)");
 		auto* dst = static_cast<uint8_t*>(mapped);
 		const auto* src = t->deferred_data.data();
-		for (UINT64 y = 0; y < h; ++y) {
-			std::memcpy(dst + y * pitch, src + y * row_bytes, row_bytes);
+		for (size_t y = 0; y < SIZE_T(h); ++y) {
+			std::memcpy(dst + y * SIZE_T(pitch), src + y * SIZE_T(row_bytes), SIZE_T(row_bytes));
 		}
 		upload->Unmap(0, nullptr);
 	}

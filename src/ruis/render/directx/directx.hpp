@@ -21,6 +21,7 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #pragma once
 
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -41,19 +42,18 @@ namespace ruis::render::directx {
 inline void check_hresult(HRESULT hr, const char* what)
 {
 	if (FAILED(hr)) {
-		throw std::runtime_error(
-			std::string("DirectX 12 call failed: ") + what + " (hr = 0x" + std::to_string(static_cast<unsigned>(hr)) +
-			")"
-		);
+		char hr_buf[16] = {0};
+		std::snprintf(hr_buf, sizeof(hr_buf), "0x%08x", static_cast<unsigned int>(hr));
+		throw std::runtime_error(std::string("DirectX 12 call failed: ") + what + " (hr = " + hr_buf + ")");
 	}
 }
 
 /**
  * @brief The shared draw uniforms, bound as a root constant buffer view.
  *
- * The matrix is stored in row-major order, which is the same order that
- * r4::matrix4 uses and the default packing order of a row-major float4x4 in
- * HLSL, so the matrix is copied directly from r4 without any transposition.
+ * The matrix is stored in column-major order, matching the default packing
+ * of a float4x4 in an HLSL cbuffer (r4 stores row-major), so the matrix is
+ * transposed on write.
  */
 struct draw_uniforms {
 	float matrix[4][4];
@@ -64,9 +64,11 @@ static_assert(sizeof(draw_uniforms) == 16 * sizeof(float) + 4 * sizeof(float));
 
 inline void write_draw_uniforms(draw_uniforms* u, const r4::matrix4<float>& m, const r4::vector4<float>& color)
 {
+	// r4 stores row-major, HLSL expects column-major: transpose first
+	auto t = m.tposed();
 	for (uint32_t r = 0; r < 4; ++r) {
 		for (uint32_t c = 0; c < 4; ++c) {
-			u->matrix[r][c] = m[r][c];
+			u->matrix[r][c] = t[r][c];
 		}
 	}
 	u->color[0] = color.x();
@@ -148,10 +150,32 @@ inline DXGI_FORMAT to_dxgi_format_8bit(rasterimage::format f)
 }
 
 // D3D12_RESOURCE_STATE_DEPTH_STENCIL was removed from the new SDK;
-// it is the same combination of states as before
-inline constexpr auto D3D12_RESOURCE_STATE_DEPTH_STENCIL = //
-	D3D12_RESOURCE_STATE_DEPTH_WRITE | //
-	D3D12_RESOURCE_STATE_DEPTH_READ;
+// the depth-stencil resources of this renderer are only written through the
+// depth-stencil view, so they are created in the (single) depth-write state.
+// (Read-only states cannot be combined with write states, so DEPTH_WRITE | DEPTH_READ
+// would be invalid.)
+inline constexpr auto D3D12_RESOURCE_STATE_DEPTH_STENCIL = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+
+// The triangle fan primitive topology (value 6).
+//
+// The guard exists because the two header sets disagree about the named
+// constant: the official Windows SDK declares D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN,
+// but the mingw-w64 headers do not, so naming it unconditionally would fail to
+// compile under mingw. __MINGW32__/__MINGW64__ is the only reliable way to tell
+// the two apart at preprocessor time (the MSVC frontend is signaled by _MSC_VER,
+// which mingw-w64 never defines; CFG_COMPILER from utki/config.hpp would
+// mis-detect mingw, as it is only the GCC/MSVC/clang split, not the
+// SDK-vs-mingw-w64 split, and MSVC is upstream of this header).
+//
+// The documented value for triangle fan is 6, so the fallback is spelled out
+// explicitly instead of referencing the unavailable constant. This is only
+// needed to compile; support is still conditional and is checked per device at
+// runtime via CheckFeatureSupport (see context::triangle_fan_supported()).
+#if defined(__MINGW32__) || defined(__MINGW64__)
+inline constexpr D3D12_PRIMITIVE_TOPOLOGY d3d12_topology_triangle_fan = static_cast<D3D12_PRIMITIVE_TOPOLOGY>(6);
+#else
+inline constexpr D3D12_PRIMITIVE_TOPOLOGY d3d12_topology_triangle_fan = D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN;
+#endif
 
 inline const D3D12_HEAP_PROPERTIES& default_heap_properties()
 {
@@ -159,7 +183,7 @@ inline const D3D12_HEAP_PROPERTIES& default_heap_properties()
 	static const auto props = D3D12_HEAP_PROPERTIES{
 		.Type = D3D12_HEAP_TYPE_DEFAULT,
 		.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-		.MemoryPoolPreference = D3D12_MEMORY_POOL_L0,
+		.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
 		.CreationNodeMask = 0,
 		.VisibleNodeMask = 0
 	};
@@ -212,7 +236,21 @@ inline const D3D12_HEAP_PROPERTIES& upload_heap_properties()
 	static const auto props = D3D12_HEAP_PROPERTIES{
 		.Type = D3D12_HEAP_TYPE_UPLOAD,
 		.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-		.MemoryPoolPreference = D3D12_MEMORY_POOL_L0,
+		.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
+		.CreationNodeMask = 0,
+		.VisibleNodeMask = 0
+	};
+	return props;
+}
+
+// a readback heap (CPU-readable; the resources created in this heap are
+// only ever copy destinations)
+inline const D3D12_HEAP_PROPERTIES& readback_heap_properties()
+{
+	static const auto props = D3D12_HEAP_PROPERTIES{
+		.Type = D3D12_HEAP_TYPE_READBACK,
+		.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+		.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
 		.CreationNodeMask = 0,
 		.VisibleNodeMask = 0
 	};
@@ -237,8 +275,20 @@ inline D3D12_RESOURCE_BARRIER transition_barrier(
 	return b;
 }
 
-// compile an HLSL shader source at runtime (via the D3D compiler);
-// the returned blob contains the DXIL bytecode
+/**
+ * @brief Compile one HLSL shader source at runtime (via the D3D compiler).
+ * @param source  the HLSL source
+ * @param entry_point  the entry point
+ * @param profile  the target profile (e.g. "vs_5_1")
+ * @return the compiled blob; the caller owns it and must release it.
+ * @throws std::runtime_error carrying the compiler's error message on failure.
+ */
+ID3DBlob* compile_hlsl_blob(const char* source, const char* entry_point, const char* profile);
+
+/**
+ * @brief Compile one HLSL shader source at runtime and return the DXIL bytecode.
+ * @throws std::runtime_error carrying the compiler's error message on failure.
+ */
 std::vector<uint8_t> compile_hlsl(const char* source, const char* entry_point, const char* profile);
 
 } // namespace ruis::render::directx

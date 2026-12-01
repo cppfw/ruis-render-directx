@@ -57,6 +57,14 @@ void index_buffer::upload(utki::span<const uint8_t> data, DXGI_FORMAT fmt, UINT 
 {
 	const auto byte_size = data.size();
 
+	this->index_format = fmt;
+	this->index_count = count;
+
+	// an empty index buffer does not need a GPU resource
+	if (byte_size == 0) {
+		return;
+	}
+
 	// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast, "the factory is owned by the renderer; the base-class reference comes from the ruis API")
 	auto& dx_f = static_cast<const ruis::render::directx::factory&>(this->factory.get());
 	auto* device = dx_f.device;
@@ -78,9 +86,6 @@ void index_buffer::upload(utki::span<const uint8_t> data, DXGI_FORMAT fmt, UINT 
 		this->gpu_va = this->resource->GetGPUVirtualAddress();
 	}
 
-	this->index_format = fmt;
-	this->index_count = count;
-
 	// ---- upload the data ----
 	{
 		ID3D12Resource* upload = nullptr;
@@ -91,7 +96,7 @@ void index_buffer::upload(utki::span<const uint8_t> data, DXGI_FORMAT fmt, UINT 
 					&upload_heap_properties(),
 					D3D12_HEAP_FLAG_NONE,
 					&desc,
-					D3D12_RESOURCE_STATE_COMMON,
+					D3D12_RESOURCE_STATE_GENERIC_READ,
 					nullptr,
 					IID_PPV_ARGS(&upload)
 				),
@@ -106,13 +111,13 @@ void index_buffer::upload(utki::span<const uint8_t> data, DXGI_FORMAT fmt, UINT 
 
 		dx_f.one_shot([&](ID3D12GraphicsCommandList* cmd) {
 			const auto barrier1 =
-				transition_barrier(upload, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+				transition_barrier(upload, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COPY_SOURCE);
 			cmd->ResourceBarrier(1, &barrier1);
 			cmd->CopyBufferRegion(this->resource, 0, upload, 0, UINT64(byte_size));
 			const auto barrier2 = transition_barrier(
 				this->resource,
 				D3D12_RESOURCE_STATE_COPY_DEST,
-				D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+				D3D12_RESOURCE_STATE_INDEX_BUFFER
 			);
 			cmd->ResourceBarrier(1, &barrier2);
 		});

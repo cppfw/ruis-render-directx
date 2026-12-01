@@ -56,6 +56,10 @@ public:
 
 	~texture_2d() override;
 
+	// the current GPU state of the texture resource (used by the renderer to
+	// record the right barriers instead of blindly transitioning on every use)
+	D3D12_RESOURCE_STATES current_state = D3D12_RESOURCE_STATE_COPY_DEST;
+
 	// deferred upload (public for the factory's upload_texture())
 	bool uploaded = false;
 	rasterimage::format deferred_format = rasterimage::format::rgba;

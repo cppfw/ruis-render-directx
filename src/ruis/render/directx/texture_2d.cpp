@@ -156,12 +156,13 @@ texture_2d::texture_2d(
 			const auto barrier2 = transition_barrier(
 				this->resource,
 				D3D12_RESOURCE_STATE_RENDER_TARGET,
-				D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+				D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
 			);
 			cmd->ResourceBarrier(1, &barrier2);
 		});
 		dx_f.one_shot_finish();
 		this->uploaded = true;
+		this->current_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	}
 }
 
@@ -220,7 +221,7 @@ void texture_2d::record_upload_commands(ID3D12GraphicsCommandList* cmd, ID3D12Re
 					.Width = w,
 					.Height = h,
 					.Depth = 1,
-					.RowPitch = UINT(this->staging_row_pitch())
+					.RowPitch = UINT(SIZE_T(this->staging_row_pitch()))
 				}
 			}
 		};
@@ -232,9 +233,10 @@ void texture_2d::record_upload_commands(ID3D12GraphicsCommandList* cmd, ID3D12Re
 	const auto barrier2 = transition_barrier(
 		this->resource,
 		D3D12_RESOURCE_STATE_COPY_DEST,
-		D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
 	);
 	cmd->ResourceBarrier(1, &barrier2);
+	this->current_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 }
 
 UINT64 texture_2d::staging_row_pitch() const
