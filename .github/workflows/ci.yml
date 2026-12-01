@@ -133,6 +133,9 @@ jobs:
         powershell.exe vcpkg-fresh/scripts/bootstrap.ps1
         $env:VCPKG_ROOT = Resolve-Path vcpkg-fresh
         $env:PATH = "$($env:VCPKG_ROOT);" + $env:PATH
+        # disable autocrlf for the vcpkg-repo clone (the default on windows runners
+        # would convert LF files to CRLF, which the vcpkg manifest checker rejects)
+        git config --global core.autocrlf false
         myci-vcpkg-deploy.ps1 -Repo cppfw/vcpkg-repo -PortDir build/vcpkg/overlay/${{ env.PACKAGE_NAME }}
     - name: upload vcpkg logs to artifacts
       if: always() # even if previous steps fail, this one needs to be run
