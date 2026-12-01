@@ -124,12 +124,14 @@ jobs:
         ./${{ matrix.config }}/test.exe
     - name: deploy vcpkg port
       if: ${{ matrix.arch == 'x64' && matrix.config == 'Release' }}
-      shell: powershell
+      shell: bash
       run: |
         # disable autocrlf for the vcpkg-repo clone (the default on windows runners
         # would convert LF files to CRLF, which the vcpkg manifest checker rejects)
         git config --global core.autocrlf false
-        myci-vcpkg-deploy.ps1 -Repo cppfw/vcpkg-repo -PortDir build/vcpkg/overlay/${{ env.PACKAGE_NAME }}
+        # the deploy script invokes vcpkg directly, so add its root to PATH
+        export PATH="$VCPKG_ROOT:$PATH"
+        bash myci/src/bash/myci-deploy-vcpkg.sh --repo cppfw/vcpkg-repo --port-dir build/vcpkg/overlay/${{ env.PACKAGE_NAME }}
     - name: upload vcpkg logs to artifacts
       if: always() # even if previous steps fail, this one needs to be run
       uses: actions/upload-artifact@v4
