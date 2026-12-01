@@ -133,3 +133,10 @@ jobs:
           vcpkg-installation/buildtrees/*/*.txt
           build/vcpkg/**/*.log
         if-no-files-found: warn
+    - name: deploy vcpkg port
+      shell: bash
+      run: |
+        export PATH="$(pwd)/myci/src/bash:${VCPKG_ROOT}:${PATH}"
+        myci-deploy-vcpkg.sh --repo cppfw/vcpkg-repo --port-dir build/vcpkg/overlay/${PACKAGE_NAME}
+      # the port is deployed once per release, from a single matrix leg
+      if: ${{ matrix.arch == 'x64' && matrix.config == 'Release' && startsWith(github.ref, 'refs/tags/') }}
