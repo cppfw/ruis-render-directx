@@ -1,3 +1,9 @@
+ruis-render-directx (1.0.3) unstable; urgency=medium
+
+  * deploy
+
+ -- Ivan Gagis <igagis@gmail.com>  Wed, 02 Dec 2026 02:34:31 +0200
+
 ruis-render-directx (1.0.2) unstable; urgency=medium
 
   * vcpkf port deploy
