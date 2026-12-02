@@ -126,12 +126,7 @@ context::~context()
 	}
 	this->pipelines.clear();
 
-	// release the compiled shader blobs
-	for (auto& blob : this->shader_blobs) {
-		if (blob != nullptr) {
-			blob->Release();
-		}
-	}
+	// release the compiled shader blobs (the vector elements invoke ID3DBlob::Release())
 	this->shader_blobs.clear();
 
 	// the screen depth
