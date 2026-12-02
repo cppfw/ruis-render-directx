@@ -131,6 +131,10 @@ jobs:
         git config --global core.autocrlf false
         # the deploy script invokes vcpkg directly, so add its root to PATH
         export PATH="$VCPKG_ROOT:$PATH"
+        # bash is needed explicitly here (not just shell: bash):
+        # Git for Windows does not preserve the executable bit on checkout
+        # (core.filemode=false), so the script must be invoked via 'bash <script>'
+        # rather than executed directly; the step also overrides the PowerShell default shell.
         bash myci/src/bash/myci-deploy-vcpkg.sh --repo cppfw/vcpkg-repo --port-dir build/vcpkg/overlay/${{ env.PACKAGE_NAME }}
     - name: upload vcpkg logs to artifacts
       if: always() # even if previous steps fail, this one needs to be run
