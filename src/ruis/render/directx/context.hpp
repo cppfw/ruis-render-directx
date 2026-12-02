@@ -43,6 +43,17 @@ class texture_2d;
 class texture_depth;
 class index_buffer;
 
+// com unique_ptr for ID3DBlob: the COM object is released (not deleted)
+struct shader_blob_deleter {
+	void operator()(ID3DBlob* blob) const noexcept
+	{
+		if (blob != nullptr) {
+			blob->Release();
+		}
+	}
+};
+using shader_blob_ptr = std::unique_ptr<ID3DBlob, shader_blob_deleter>;
+
 // a key identifying a unique ID3D12PipelineState (PSO). The pipeline is
 // independent of the particular vertex array, since the vertex input layout
 // depends only on the shader (determining the attributes), and the actual
@@ -230,7 +241,7 @@ private:
 	std::unordered_map<pipeline_key, ID3D12PipelineState*, pipeline_key_hash> pipelines;
 	// the shader blobs compiled for the pipelines created this frame
 	// (they must stay alive while their PSOs are alive)
-	std::vector<std::unique_ptr<ID3DBlob>> shader_blobs;
+	std::vector<shader_blob_ptr> shader_blobs;
 
 	// ---- current frame state ----
 	bool frame_begun = false;
