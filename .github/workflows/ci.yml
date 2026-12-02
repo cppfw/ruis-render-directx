@@ -123,7 +123,7 @@ jobs:
         cd build/vcpkg/test
         ./${{ matrix.config }}/test.exe
     - name: deploy vcpkg port
-      if: ${{ matrix.arch == 'x64' && matrix.config == 'Release' }}
+      if: ${{ startsWith(github.ref, 'refs/tags/') && matrix.arch == 'x64' && matrix.config == 'Release' }}
       shell: bash
       run: |
         # disable autocrlf for the vcpkg-repo clone (the default on windows runners
